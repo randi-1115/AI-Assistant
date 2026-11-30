@@ -72,6 +72,17 @@ def _clear_search_override():
     app.dependency_overrides.pop(get_search_service, None)
 
 
+@pytest.fixture(autouse=True)
+def _force_p1_search_path(monkeypatch):
+    """本模块验证 P1 预检索搜索，而不是 P2 工具循环。
+
+    TOOLS_ENABLED 非空时请求会走 agent 路径，mock 模型不会主动调用
+    web_search，P1 的 tool_status/source 断言就失去意义。这里显式关闭工具，
+    让测试继续覆盖它本来要覆盖的搜索路径。
+    """
+    monkeypatch.setattr(get_settings(), "tools_enabled", "")
+
+
 async def stream(
     client: AsyncClient,
     conversation_id: int,

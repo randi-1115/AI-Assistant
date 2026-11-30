@@ -17,6 +17,8 @@ python-multipart
 pypdf
 python-docx
 Pillow
+# MCP (Model Context Protocol) client + FastMCP demo server.
+mcp>=1.30,<2
 
 # Development/test dependencies
 pytest

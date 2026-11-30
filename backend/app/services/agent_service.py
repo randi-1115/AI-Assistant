@@ -1,7 +1,7 @@
 """Agent 执行服务：模型自主决定调用工具的有界循环。
 
 职责边界：
-- 只负责"工具模式"这一轮的执行，产出 `token` / `tool_status` / `source` 事件；
+- 只负责工具循环这一轮的执行，产出 `token` / `tool_status` / `source` 事件；
 - 不写助手消息的最终状态——`ChatService` 仍是统一聊天入口，负责 message_start /
   message_end、异常归一化和消息落库；
 - 不直接 import `chat_service`，避免循环依赖。
@@ -131,12 +131,14 @@ class AgentService:
         *,
         session_factory: async_sessionmaker[AsyncSession] = SessionLocal,
         options_factory: Callable[[], ChatOptions] | None = None,
+        mcp_manager: Any | None = None,
     ) -> None:
         self.provider = provider
         self.search_service = search_service
         self.settings = settings
         self.session_factory = session_factory
         self._options_factory = options_factory or self._default_options
+        self.mcp_manager = mcp_manager
 
     def _default_options(self) -> ChatOptions:
         return ChatOptions(
@@ -168,7 +170,7 @@ class AgentService:
         messages = list(provider_messages)
 
         if not definitions:
-            logger.warning("agent 模式没有可用工具，退化为普通回答")
+            logger.warning("本轮没有可用工具，退化为普通回答")
             async for item in self._stream_once(state, messages, request, options):
                 yield item
         elif self.provider.supports(Capability.TOOL_CALLING):
@@ -188,7 +190,9 @@ class AgentService:
 
     def _build_registry(self, context: AgentTurnContext) -> ToolRegistry:
         registry = build_default_registry(
-            self.settings, search_service=self.search_service
+            self.settings,
+            search_service=self.search_service,
+            mcp_manager=self.mcp_manager,
         )
         # 联网工具是否可见由用户的搜索开关决定；没附件就不暴露文档检索。
         if registry.get("web_search") and context.search_mode != "auto":

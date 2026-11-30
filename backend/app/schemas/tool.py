@@ -14,7 +14,9 @@ from pydantic import BaseModel, Field
 class ToolDefinitionOut(BaseModel):
     name: str
     description: str
-    parameters: dict[str, Any] = Field(description="Pydantic 生成的 JSON Schema")
+    parameters: dict[str, Any] = Field(
+        description="JSON Schema（本地工具由 Pydantic 生成，MCP 工具使用 inputSchema）"
+    )
     timeout_seconds: float = Field(gt=0)
     available: bool
     unavailable_reason: str | None = None

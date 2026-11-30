@@ -139,6 +139,45 @@ class Settings(BaseSettings):
     # 工具结果回填模型前的硬上限；单个工具可以设得更小。
     tool_max_output_chars: int = 8000
 
+    # --- P3 长期记忆（简化版：默认开启，只有设置页开关与清空全部）---
+    # 全局 kill switch：关闭后不再自动提炼；手动关闭用户开关仍会停止注入。
+    memory_extraction_enabled: bool = True
+    # 至少累计多少条新用户消息才尝试提炼，避免每轮都额外调用模型。
+    memory_extraction_min_user_messages: int = 2
+    # 两次提炼之间的最小间隔，限制成本。
+    memory_extraction_min_interval_seconds: int = 60
+    # 一次提炼最多看多少条消息、多少字符，以及现有记忆的预算。
+    memory_extraction_max_messages: int = 12
+    memory_extraction_max_chars: int = 6000
+    memory_extraction_existing_max_chars: int = 2000
+    memory_extraction_existing_limit: int = 30
+    # 一次提炼最多新增多少条，避免记忆爆炸。
+    memory_extraction_max_items: int = 3
+    memory_extraction_timeout_seconds: float = 20.0
+    memory_extraction_max_output_tokens: int = 512
+    # 每个用户最多保留多少条活跃记忆；达到上限后自动提炼静默跳过新增。
+    memory_max_active: int = 100
+    memory_max_content_chars: int = 500
+    memory_query_max_candidates: int = 200
+    # 注入预算：高重要度保底 + 关键词相关补充。
+    memory_injection_max_items: int = 5
+    memory_injection_always_items: int = 3
+    memory_injection_importance_threshold: float = 0.7
+    memory_injection_max_chars: int = 1200
+
+    # --- P6 MCP Stdio 客户端（简化切片）---
+    # 默认关闭；command/args 只能来自 operator 配置文件，模型不能决定。
+    mcp_enabled: bool = False
+    mcp_servers_file: str = "mcp_servers.json"
+    mcp_startup_timeout_seconds: float = 20.0
+    mcp_call_timeout_seconds: float = 15.0
+    mcp_max_servers: int = 8
+    mcp_max_tools: int = 30
+    mcp_max_output_chars: int = 8000
+    mcp_max_resource_chars: int = 6000
+    mcp_max_prompt_chars: int = 6000
+    mcp_max_schema_chars: int = 4000
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
@@ -259,6 +298,69 @@ class Settings(BaseSettings):
                 "AGENT_TOTAL_TIMEOUT_SECONDS 不能小于 TOOL_TIMEOUT_SECONDS，"
                 "否则工具还没跑完总预算就耗尽"
             )
+        return self
+
+    @model_validator(mode="after")  # 检查 P3 记忆参数是否自洽
+    def _check_memory_config(self) -> "Settings":
+        if self.memory_extraction_min_user_messages < 1:
+            raise ValueError("MEMORY_EXTRACTION_MIN_USER_MESSAGES 必须大于等于 1")
+        if self.memory_extraction_min_interval_seconds < 0:
+            raise ValueError("MEMORY_EXTRACTION_MIN_INTERVAL_SECONDS 不能为负数")
+        if self.memory_extraction_max_messages < 1:
+            raise ValueError("MEMORY_EXTRACTION_MAX_MESSAGES 必须大于等于 1")
+        if self.memory_extraction_max_chars < 1:
+            raise ValueError("MEMORY_EXTRACTION_MAX_CHARS 必须大于等于 1")
+        if self.memory_extraction_existing_max_chars < 0:
+            raise ValueError("MEMORY_EXTRACTION_EXISTING_MAX_CHARS 不能为负数")
+        if self.memory_extraction_existing_limit < 0:
+            raise ValueError("MEMORY_EXTRACTION_EXISTING_LIMIT 不能为负数")
+        if not 1 <= self.memory_extraction_max_items <= 10:
+            raise ValueError("MEMORY_EXTRACTION_MAX_ITEMS 必须在 [1, 10] 内")
+        if not 0 < self.memory_extraction_timeout_seconds <= 60:
+            raise ValueError("MEMORY_EXTRACTION_TIMEOUT_SECONDS 必须在 (0, 60] 内")
+        if not 64 <= self.memory_extraction_max_output_tokens <= 2048:
+            raise ValueError("MEMORY_EXTRACTION_MAX_OUTPUT_TOKENS 必须在 [64, 2048] 内")
+        if self.memory_max_active < 1:
+            raise ValueError("MEMORY_MAX_ACTIVE 必须大于等于 1")
+        if not 1 <= self.memory_max_content_chars <= 2000:
+            raise ValueError("MEMORY_MAX_CONTENT_CHARS 必须在 [1, 2000] 内")
+        if self.memory_query_max_candidates < 1:
+            raise ValueError("MEMORY_QUERY_MAX_CANDIDATES 必须大于等于 1")
+        if not 1 <= self.memory_injection_max_items <= 10:
+            raise ValueError("MEMORY_INJECTION_MAX_ITEMS 必须在 [1, 10] 内")
+        if not 0 <= self.memory_injection_always_items <= self.memory_injection_max_items:
+            raise ValueError(
+                "MEMORY_INJECTION_ALWAYS_ITEMS 必须在 [0, MEMORY_INJECTION_MAX_ITEMS] 内"
+            )
+        if not 0 <= self.memory_injection_importance_threshold <= 1:
+            raise ValueError("MEMORY_INJECTION_IMPORTANCE_THRESHOLD 必须在 [0, 1] 内")
+        if not 0 < self.memory_injection_max_chars <= 8000:
+            raise ValueError("MEMORY_INJECTION_MAX_CHARS 必须在 (0, 8000] 内")
+        return self
+
+    @model_validator(mode="after")  # 检查 P6 MCP 参数是否自洽
+    def _check_mcp_config(self) -> "Settings":
+        if not 0 < self.mcp_startup_timeout_seconds <= 120:
+            raise ValueError("MCP_STARTUP_TIMEOUT_SECONDS 必须在 (0, 120] 内")
+        if not 0 < self.mcp_call_timeout_seconds <= 120:
+            raise ValueError("MCP_CALL_TIMEOUT_SECONDS 必须在 (0, 120] 内")
+        if self.mcp_call_timeout_seconds > self.agent_total_timeout_seconds:
+            raise ValueError(
+                "MCP_CALL_TIMEOUT_SECONDS 不能大于 AGENT_TOTAL_TIMEOUT_SECONDS，"
+                "否则工具还没返回总预算就耗尽"
+            )
+        if not 1 <= self.mcp_max_servers <= 32:
+            raise ValueError("MCP_MAX_SERVERS 必须在 [1, 32] 内")
+        if not 1 <= self.mcp_max_tools <= 200:
+            raise ValueError("MCP_MAX_TOOLS 必须在 [1, 200] 内")
+        if not 256 <= self.mcp_max_output_chars <= 50_000:
+            raise ValueError("MCP_MAX_OUTPUT_CHARS 必须在 [256, 50000] 内")
+        if not 256 <= self.mcp_max_resource_chars <= 50_000:
+            raise ValueError("MCP_MAX_RESOURCE_CHARS 必须在 [256, 50000] 内")
+        if not 256 <= self.mcp_max_prompt_chars <= 50_000:
+            raise ValueError("MCP_MAX_PROMPT_CHARS 必须在 [256, 50000] 内")
+        if not 256 <= self.mcp_max_schema_chars <= 50_000:
+            raise ValueError("MCP_MAX_SCHEMA_CHARS 必须在 [256, 50000] 内")
         return self
 
 

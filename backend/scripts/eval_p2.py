@@ -151,7 +151,6 @@ async def run_phase(cases: list[dict[str, Any]], mode: str, keep: bool) -> list[
                 try:
                     payload: dict[str, Any] = {
                         "content": case["query"],
-                        "agent_mode": "auto",
                         "search_mode": case.get("search_mode", "off"),
                     }
                     if case.get("file"):

@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { storeToRefs } from 'pinia'
 import { nextTick, ref } from 'vue'
+import { useRouter } from 'vue-router'
 
 import { useConversationsStore } from '../../stores/conversations'
 
 const store = useConversationsStore()
+const router = useRouter()
 const { items, currentId, loading, error } = storeToRefs(store)
 
 const editingId = ref<number | null>(null)
@@ -43,13 +45,34 @@ async function confirmDelete(conversationId: number, title: string): Promise<voi
   if (!ok) return
   await store.remove(conversationId)
 }
+
+async function startNewChat(): Promise<void> {
+  const created = await store.create()
+  if (created) await router.push({ name: 'chat' })
+}
+
+function openConversation(conversationId: number): void {
+  store.select(conversationId)
+  // 从设置页点会话时回到聊天页；已经在聊天页时 push 同一路由是空操作。
+  void router.push({ name: 'chat' })
+}
 </script>
 
 <template>
   <div class="sidebar-inner">
-    <h1>AI 助手</h1>
-
-    <button class="new-chat" type="button" @click="store.create()">+ 新建对话</button>
+    <button class="new-chat" type="button" @click="startNewChat">
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        aria-hidden="true"
+      >
+        <path d="M12 5v14M5 12h14" />
+      </svg>
+      <span>新建对话</span>
+    </button>
 
     <p v-if="error" class="sidebar-error">{{ error }}</p>
 
@@ -76,7 +99,7 @@ async function confirmDelete(conversationId: number, title: string): Promise<voi
             class="conversation-title"
             type="button"
             :title="conversation.title"
-            @click="store.select(conversation.id)"
+            @click="openConversation(conversation.id)"
             @dblclick="startEdit(conversation.id, conversation.title)"
           >
             {{ conversation.title }}
@@ -103,5 +126,25 @@ async function confirmDelete(conversationId: number, title: string): Promise<voi
 
     <p v-if="loading" class="muted">加载中…</p>
     <p v-else-if="!items.length" class="muted">还没有会话。点上面的「新建对话」开始。</p>
+
+    <div class="sidebar-footer">
+      <RouterLink class="sidebar-settings-link" to="/settings">
+        <svg
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          aria-hidden="true"
+        >
+          <circle cx="12" cy="12" r="3" />
+          <path
+            d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.88 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.11 1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.88.34H9a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.88-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.88V9a1.7 1.7 0 0 0 1.55 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"
+          />
+        </svg>
+        <span>设置</span>
+      </RouterLink>
+    </div>
   </div>
 </template>

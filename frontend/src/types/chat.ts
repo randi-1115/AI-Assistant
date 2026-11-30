@@ -11,15 +11,12 @@ export type ChatMode =
 
 export type SearchMode = 'auto' | 'off'
 
-/** 工具模式：off 保持 P1 预检索；auto 由模型决定调用哪些工具。 */
-export type AgentMode = 'auto' | 'off'
-
 export interface ChatStreamRequest {
   content: string
   attachment_ids?: number[]
   mode?: ChatMode
+  /** 只授权联网搜索；是否调用 web_search 由后端模型决定。 */
   search_mode?: SearchMode
-  agent_mode?: AgentMode
 }
 
 export interface ChatUsage {

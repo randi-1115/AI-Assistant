@@ -12,13 +12,14 @@
 | P1 | 文件上传/解析/切块/关键词 RAG、Tavily+SerpApi 联网搜索、来源与降级 | **已完成** |
 | P1.5 | 真实文档/搜索评测、正文抽取、查询规划、来源多样性、延迟/成本门槛 | **已完成（有已知边界）** |
 | P2 | Agent 核心：工具协议、function calling、有界循环、tool_run 日志、工具状态 UI | **已完成（评测通过）** |
-| P3 | 长期记忆、设置、创作模式、自定义指令 | 计划 |
+| P3 | 长期记忆、设置开关、清空全部、帮我写作模式（文章/润色/续写/大纲/总结） | **已完成** |
 | P4 | 图像理解、语音输入/朗读（不做图像生成） | 计划 |
 | P5 | 多模型切换、认证/多用户、部署、限流、可观测性、CI | 计划 |
-| P6 | MCP/插件、工作模式、可选多 Agent | 计划 |
+| P6 | MCP Stdio 客户端（tools/resources/prompts） | **已完成（切片）** |
+| P6 后续 | MCP HTTP 传输、插件、工作模式、可选多 Agent | 计划 |
 | P7 | 视频、图像生成/编辑、训练/微调、社交/支付 | 暂缓 |
 
-> P2 已完成：工具协议、注册表、provider tool calling、有界循环、`tool_runs`、前端工具状态与"工具模式"开关均已实现；`agent_mode` 默认关闭。11 个场景的评测（mock 2 + 真实 9）全部通过，结果见 `docs/P2-EVALUATION.md`，协议见 `docs/AGENT-TOOL-PROTOCOL.md`。
+> P2 已完成：工具协议、注册表、provider tool calling、有界循环、`tool_runs`、前端工具状态均已实现；工具由后端按 `TOOLS_ENABLED` 自动装配，模型按需调用（前端不再有"工具模式"开关）。11 个场景的评测（mock 2 + 真实 9）全部通过，结果见 `docs/P2-EVALUATION.md`，协议见 `docs/AGENT-TOOL-PROTOCOL.md`。
 
 ## 功能矩阵
 
@@ -32,8 +33,10 @@
 | 搜索正文抽取、查询规划、来源质量/多样性、缓存/预算 | 已实现（P1.5） |
 | 文件标题路径、表格、overlap 预算、IDF/引用校验 | 已实现（P1.5） |
 | 工具协议/注册表/calculator/document_search/web_search、只读工具清单 | 已实现（P2.1–P2.3） |
-| Provider tool calling、有界循环、结构化兜底、tool_runs、工具状态 UI、工具模式开关 | 已实现（P2.4–P2.7） |
-| 长期记忆、创作模式、设置页 | 计划（P3） |
+| MCP Stdio 客户端：tools/resources/prompts、离线 demo、只读状态 | 已实现（P6 切片） |
+| Provider tool calling、有界循环、结构化兜底、tool_runs、工具状态 UI、后端自动选择工具 | 已实现（P2.4–P2.7） |
+| 长期记忆（默认开启、自动提炼/注入、设置页开关与清空全部） | 已实现（P3 简化版） |
+| “帮我写作”模式：文章创作/润色/续写/大纲生成/总结 | 已实现（P3 收尾） |
 | 图像理解、语音输入/朗读 | 计划（P4） |
 | 多模型切换、认证/多用户、部署 | 计划（P5） |
 | 视频、图像生成/编辑 | 暂缓 |
@@ -172,9 +175,16 @@ SERPAPI_API_KEY=...
 | `SEARCH_CONTEXT_MAX_CHARS` / `SEARCH_SNIPPET_CHARS` | 3000 / 300 | 网页资料预算 / 来源摘要长度 |
 | `RAG_CANDIDATES_PER_FILE` / `RAG_MAX_EXCERPTS_PER_FILE` | 400 / 2 | 每附件候选块 / 多文件时每文件 excerpt 上限 |
 | `CONTEXT_MAX_MESSAGES` / `CONTEXT_MAX_CHARS` | 20 / 8000 | 历史消息条数 / 上下文字符预算 |
-| `TOOLS_ENABLED` | `calculator,document_search,web_search` | 工具白名单；留空禁用全部工具 |
+| `TOOLS_ENABLED` | `calculator,document_search,web_search` | 本地工具白名单；留空只禁用本地工具（不影响 MCP） |
+| `MCP_ENABLED` / `MCP_SERVERS_FILE` | `false` / `mcp_servers.json` | MCP Stdio 总开关 / server 配置文件 |
+| `MCP_CALL_TIMEOUT_SECONDS` / `MCP_MAX_TOOLS` | 15 / 30 | MCP 单次调用超时 / 最多暴露工具数 |
+| `MCP_MAX_RESOURCE_CHARS` / `MCP_MAX_PROMPT_CHARS` | 6000 / 6000 | MCP 资源 / prompt 返回上限 |
 | `TOOL_TIMEOUT_SECONDS` / `TOOL_MAX_OUTPUT_CHARS` | 15 / 8000 | 单工具超时 / 输出上限；超时必须大于 `SEARCH_TOTAL_TIMEOUT_SECONDS` |
 | `AGENT_MAX_TOOL_CALLS` / `AGENT_TOTAL_TIMEOUT_SECONDS` | 3 / 90 | 单轮工具执行次数上限 / 整轮时间预算 |
+| `MEMORY_EXTRACTION_ENABLED` | `true` | 自动提炼 kill switch（不影响已有记忆注入） |
+| `MEMORY_EXTRACTION_MIN_USER_MESSAGES` / `MEMORY_EXTRACTION_MIN_INTERVAL_SECONDS` | 2 / 60 | 至少累计多少条新用户消息、间隔多久才提炼 |
+| `MEMORY_EXTRACTION_MAX_ITEMS` / `MEMORY_MAX_ACTIVE` | 3 / 100 | 每次最多新增 / 每用户活跃记忆上限 |
+| `MEMORY_INJECTION_MAX_ITEMS` / `MEMORY_INJECTION_MAX_CHARS` | 5 / 1200 | 注入条数 / 字符预算 |
 | `MOCK_FORCE_ERROR` | 空 | 强制 mock 报错：`upstream`/`timeout`/`rate_limit`/`auth` |
 
 完整列表见 `backend/.env.example`。
@@ -234,12 +244,13 @@ ai-assistant-v1/
 │       ├── models/        # SQLAlchemy ORM
 │       ├── repositories/  # SQL 查询（强制按 user_id 过滤）
 │       ├── schemas/       # Pydantic 请求/响应契约
-│       ├── services/      # 聊天入口、agent 循环、会话、文件、搜索
+│       ├── services/      # 聊天入口、agent 循环、会话、文件、搜索、记忆
 │       ├── ai/providers/  # LLM 抽象、mock、OpenAI 兼容 adapter
+│       ├── mcp/           # MCP Stdio 客户端：配置、worker、命名、内容转换
 │       ├── rag/           # 解析、切块、关键词检索、RAG 提示词（已实现）
 │       ├── search/        # Tavily/SerpApi、主备切换、搜索提示词（已实现）
 │       ├── storage/       # 私有存储抽象与本地实现（已实现）
-│       └── tools/         # 工具协议/注册表/calculator/document_search/web_search
+│       └── tools/         # 工具协议/注册表/calculator/document_search/web_search/MCP 适配
 ├── frontend/src/
 │   ├── api/               # 请求封装、SSE 解析
 │   ├── components/        # 布局、聊天、上传、来源、工具状态
@@ -247,8 +258,9 @@ ai-assistant-v1/
 │   ├── types/             # 与后端 schema 对应的类型
 │   ├── views/             # 页面
 │   └── utils/             # Markdown、metadata 解析
-├── backend/scripts/       # eval_p15.py 质量评测脚本
-├── backend/tests/fixtures/ # 评测文档生成器与 query/doc 用例
+├── backend/scripts/       # eval_p15.py、mcp_demo_server.py
+├── backend/mcp_servers.example.json # MCP server 配置示例（实际文件 gitignore）
+├── backend/tests/fixtures/ # 评测文档生成器、MCP fake server
 └── data/uploads/          # 本地上传目录（已使用）
 ```
 
@@ -258,17 +270,21 @@ ai-assistant-v1/
 2. **文件细节**：针对具体段落/数字提问 → 召回对应片段，资料不足时明确说明。
 3. **时效新闻**：打开联网搜索 → 问“最近一周 AI 圈有什么新闻” → 先显示联网状态，再出现带日期的可点击来源。
 4. **失败降级**：不配置/填错搜索 key → 明确提示“联网搜索不可用”，聊天继续，不伪造来源。
-5. **Agent 工具（P2）**：打开"工具模式" → 算数、查文件、查网页或组合任务 → 工具状态条（参数/耗时/失败原因）、`tool_runs` 日志；mock 下用 `__mock_tool__calculator {"expression":"(1+2)*3"}` 触发。
-6. **记忆（P3）**：开启记忆后记住偏好；关闭/删除后不再注入。
+5. **Agent 工具（P2）**：直接提问 → 算数、查文件、查网页或组合任务时模型按需调用工具 → 工具状态条（参数/耗时/失败原因）、`tool_runs` 日志；mock 下用 `__mock_tool__calculator {"expression":"(1+2)*3"}` 触发。
+6. **记忆（P3）**：默认开启；聊两轮后自动提炼偏好；设置页可看条数、关闭记忆、清空全部。关闭/清空后新的回答不再召回。
+7. **帮我写作（P3 收尾）**：输入框工具栏点「帮我写作」→ 蓝色 `帮我写作 ×` chip、占位符“输入主题和写作要求”；可写文章、润色、续写、列大纲、总结，点 × 回到普通对话。写作模式不调用 Agent/MCP 工具，附件和联网搜索仍可用。
+8. **MCP（P6 切片）**：复制 `backend/mcp_servers.example.json` 为 `mcp_servers.json`，在 `.env` 设 `MCP_ENABLED=true` 并重启；设置页显示 MCP server 状态。聊天里让模型调用 MCP echo/add、列出并读取 `demo://readme`、获取 `explain` prompt；工具状态条会显示 `MCP/demo` 标签。
 
 ## 已知限制
 
 - **文件 RAG 是关键词检索**：中文二元组 + 英文/代码词 + IDF/标题路径，同义改写/跨语言召回仍有限；扫描版 PDF/图片不 OCR。
 - **搜索正文依赖 Tavily raw content**：SerpApi 备源仍只有摘要；宽泛新闻可能只返回单一媒体，模型必须明确说明来源不足；没有自建页面抓取器/SSRF 面。
 - **图片上传暂不支持**（415）；图像理解与语音在 P4。
-- **工具模式默认关闭**：关闭时仍是 P1 预检索；开启后才有工具循环。工具结果不写入 `messages` 表，后续轮次不重放工具上下文，只能通过最终回答与 `tool_runs` 追溯。
+- **工具由后端自动选择**：`TOOLS_ENABLED` 非空或有可用 MCP 工具即启用工具循环，模型按需调用；两者都没有时回落 P1 预检索。联网搜索仍需用户打开开关授权。工具结果不写入 `messages` 表，后续轮次不重放工具上下文，只能通过最终回答与 `tool_runs` 追溯。
+- **MCP 是 Stdio 切片**：server 由 operator 配置、进程级且不分用户；没有 per-message 授权开关、HTTP 传输、`list_changed` 热更新；`.venv` 需安装 `mcp`。多用户隔离（P5）前不要让 MCP server 暴露用户私有数据。
 - **P2 已评测**：11 个场景（mock 2 + 真实 9）全部通过，详见 `docs/P2-EVALUATION.md`；真实评测非确定性，web 用例在搜索降级时允许 skip 并记录原因。搜索慢时模型可能重试，单轮 web 对话可能需要 30–40s。
-- **长期记忆、创作模式仍在计划中（P3）**：`mode` 字段目前只校验、不改变行为。
+- **长期记忆是简化版**：默认开启；只能看条数并清空全部，不能逐条查看/编辑/删除；没有自定义指令。自动提炼会额外调用模型，mock provider 不会产生真实记忆，真实验收需 `LLM_PROVIDER=deepseek`。
+- **创作模式只做了“帮我写作”**：`mode=write` 覆盖文章创作/润色/续写/大纲生成/总结；翻译、brainstorm、study 未做。写作模式禁用 Agent/MCP 工具，保留附件 RAG 和联网搜索。
 - **旧上传不会自动重索引**：解析/切块改进只影响新上传；旧文件需重新上传（或后续用重解析脚本）。
 - **没有登录认证**：固定本地开发用户，所有查询按 `user_id` 过滤，但不等同于多用户安全隔离；公开部署前必须补认证、限流、HTTPS。
 - **前端限制**：只加载最近 100 条消息/50 个会话，没有分页加载控件；缺组件/E2E 测试与 CI。
@@ -291,5 +307,7 @@ ai-assistant-v1/
 - `docs/DEVELOPMENT-ROADMAP.md` —— P0–P7 阶段、验收、评测门禁、作品产出
 - `docs/API-SPEC.md` —— 接口契约（含 SSE 事件格式）
 - `docs/DB-SCHEMA.md` —— 数据库表结构
+- `docs/P3-MEMORY.md` —— 简化版长期记忆的生命周期、注入公式、成本/隐私与验收
+- `docs/MCP.md` —— MCP Stdio 配置、架构、安全边界、demo 与错误码
 
-> 说明：`API-SPEC.md` / `DB-SCHEMA.md` 中仍有部分“计划中”的记忆/设置接口与表结构，尚未挂载或迁移；状态标记将在后续独立任务中同步。
+> 说明：P3 记忆/设置接口与表结构已实现并同步到 `API-SPEC.md` / `DB-SCHEMA.md`；帮我写作模式已接入，翻译/其他创作模式、自定义指令、记忆列表仍为后续范围。

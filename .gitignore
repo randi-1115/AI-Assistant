@@ -23,6 +23,9 @@ data/uploads/*
 backend/data/*
 !backend/data/.gitkeep
 
+# MCP server config may contain local paths or secrets
+backend/mcp_servers.json
+
 # IDE / OS
 .vscode/
 .idea/

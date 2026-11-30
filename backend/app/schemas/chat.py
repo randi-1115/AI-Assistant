@@ -33,20 +33,15 @@ class SearchMode(StrEnum):
     OFF = "off"
 
 
-class AgentMode(StrEnum):
-    AUTO = "auto"
-    OFF = "off"
-
-
 class ChatStreamRequest(BaseModel):
     content: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
     # 显式附带的文件；只有这些文件参与本轮检索。
     attachment_ids: list[int] = Field(default_factory=list, max_length=10)
     mode: ChatMode = ChatMode.CHAT
     # 默认关闭：联网搜索会产生外部请求与费用，必须由用户显式开启。
+    # 它只授权 web_search 工具，是否真的调用由模型决定。
     search_mode: SearchMode = SearchMode.OFF
-    # 默认关闭：关闭时保持 P1 预检索行为；开启后由模型决定调用哪些工具。
-    agent_mode: AgentMode = AgentMode.OFF
+    # 工具能力不再由请求选择：后端按 TOOLS_ENABLED 自动装配，模型按需调用。
 
 
 class UsagePayload(BaseModel):

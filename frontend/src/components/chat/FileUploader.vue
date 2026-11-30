@@ -86,12 +86,23 @@ async function handleFiles(event: Event): Promise<void> {
     />
     <button
       type="button"
-      class="attach-button"
+      class="attach-button icon-button"
+      :class="{ 'is-uploading': uploading }"
       :disabled="disabled || uploading"
-      :title="`上传文件（最大 ${MAX_UPLOAD_MB}MB）`"
+      :title="uploading ? '上传中…' : `上传文件（最大 ${MAX_UPLOAD_MB}MB）`"
+      aria-label="上传文件"
       @click="pick"
     >
-      {{ uploading ? '上传中…' : '＋ 文件' }}
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2"
+        stroke-linecap="round"
+        aria-hidden="true"
+      >
+        <path d="M12 5v14M5 12h14" />
+      </svg>
     </button>
   </div>
 </template>

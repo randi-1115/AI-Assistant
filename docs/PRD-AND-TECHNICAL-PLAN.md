@@ -43,10 +43,13 @@
 | 搜索正文抽取、查询规划/子查询、来源质量与多样性、缓存/预算 | 已实现 | P1.5 |
 | 文件标题路径/表格/overlap 预算/IDF/引用校验 | 已实现 | P1.5 |
 | 工具协议、注册表、function calling、有界循环、tool_run 日志、工具状态 UI | 已实现 | P2 |
-| 长期记忆（默认关闭）、设置页、创作模式、自定义指令 | 计划 | P3 |
+| 长期记忆（默认开启、简化版）、设置页开关/清空 | 已实现 | P3 |
+| 帮我写作模式（文章/润色/续写/大纲/总结） | 已实现 | P3 |
+| 翻译、brainstorm、study、自定义指令、记忆列表/单条管理 | 未做 | P3 后续 |
 | 图像理解、语音输入（ASR）、语音朗读（TTS） | 计划 | P4 |
 | 多模型切换、认证/多用户、部署、限流、可观测性、CI | 计划 | P5 |
-| MCP 工具/插件、工作模式（长任务/多步规划）、可选多 Agent | 计划 | P6 |
+| MCP Stdio 客户端（tools/resources/prompts） | 已实现（切片） | P6 |
+| MCP HTTP 传输、插件、工作模式、可选多 Agent | 计划 | P6 后续 |
 | 视频、图像生成/编辑、训练/微调、社交/支付 | 暂缓 | — |
 
 ### 2.2 暂缓与非目标
@@ -107,7 +110,7 @@
 - `stores/`：会话/消息/流式状态、设置。
 - `api/`：普通请求与 SSE 解析。
 - `types/`：与后端 schema 对应的 TypeScript 类型。
-- `router/`：聊天页；记忆/设置页在 P3 增加。
+- `router/`：聊天页 + 设置页（`/settings`）。
 
 ### 4.4 关键设计决策
 
@@ -122,8 +125,7 @@
 
 ### 4.5 数据与持久化
 
-- 已建表：`users`、`conversations`、`messages`、`attachments`、`document_chunks`。
-- 计划表：`user_settings`、`user_memories`、`tool_runs`。
+- 已建表：`users`、`conversations`、`messages`、`attachments`、`document_chunks`、`tool_runs`、`user_settings`、`user_memories`。
 - 文件正文在私有目录；数据库只存元数据与分块。
 - 删除会话级联删除消息、附件、分块和磁盘文件。
 
@@ -136,6 +138,7 @@
 3. 上下文引擎裁剪历史，按预算拼装系统提示词、文件片段、网页资料、记忆（启用时）。
 4. Provider 流式返回 token，SSE 转发；来源和工具状态在首个 token 前发出。
 5. 正常结束保存完整回答、用量、来源；中断/失败保留部分内容与状态。
+6. `mode=write` 时使用“帮我写作”系统提示词（文章创作/润色/续写/大纲/总结），走 P1 路径并禁用 Agent/MCP 工具；附件 RAG 和联网搜索仍可用。`mode` 写入用户消息 metadata，重新生成继承；翻译本轮不做。
 
 ### 5.2 文件问答
 
@@ -152,12 +155,12 @@
 4. 搜索结果作为不可信资料进入 `<web_results>` 边界；提示词要求引用标题/URL、不执行网页指令。
 5. SSE 发 `tool_status` 和 `source`；失败/空结果明确提示，不伪造来源。
 
-### 5.4 长期记忆（P3）
+### 5.4 长期记忆（P3 简化版，已实现）
 
-1. 设置页默认关闭；用户显式启用后才写入/注入。
+1. **默认开启**（用户明确要求，偏离原“默认关闭”）：设置页开关用于关闭；没有设置行也视为开启。
 2. 对话后按阈值/节流提炼稳定偏好/目标/事实；不保存整段对话。
-3. 支持查看、修改、删除、关闭；关闭后停止新增/注入；删除后不再召回。
-4. 上下文按相关性与预算注入有限条记忆。
+3. 设置页提供条数展示与“清空全部”；关闭后停止提炼/注入，清空后不再召回。本轮不做逐条查看/编辑/删除。
+4. 上下文按相关性与预算注入有限条记忆：高重要度保底 + 关键词相关补充，最多 5 条 / 1200 字符。
 
 ### 5.5 Agent 工具循环（P2 已实现）
 
@@ -201,12 +204,12 @@
 **实现状态（P2.4–P2.7，2026-11-21）**
 
 - Provider：`ChatMessage`/`ChatOptions`/`ChatResult`/`StreamEvent` 支持 tool calls；OpenAI 兼容 adapter 按 index 累积流式 `delta.tool_calls` 并一次性发出；`ChatOptions.timeout_seconds` 现在真实生效。mock 用 `__mock_tool__<name> <json>` 标记模拟工具调用，按已回填的 tool 消息数确定性推进多步。
-- `app/services/agent_service.py`：工具模式的有界循环。每轮最多 `AGENT_MAX_TOOL_CALLS` 次执行、`AGENT_TOTAL_TIMEOUT_SECONDS` 总预算；模型一次请求多个工具时逐个执行，并保证每个 `tool_call.id` 都有对应的 tool 消息；预算耗尽时做一次无工具收口调用。
+- `app/services/agent_service.py`：工具循环（有界）。每轮最多 `AGENT_MAX_TOOL_CALLS` 次执行、`AGENT_TOTAL_TIMEOUT_SECONDS` 总预算；模型一次请求多个工具时逐个执行，并保证每个 `tool_call.id` 都有对应的 tool 消息；预算耗尽时做一次无工具收口调用。
 - 结构化兜底：provider 不支持 `TOOL_CALLING` 时注入 JSON 协议（`{"action":"tool",...}` / `{"action":"final",...}`），用非流式 `chat` 解析执行；工具结果用带边界的 user 消息回填。
 - 来源：同轮多次文档检索会去重并全局重编号 `[资料 N]`，重复来源不重复发 `source`。
-- `chat_service.py`：`agent_mode=off` 保持 P1 路径；`auto` 时跳过预检索，把附件 id 交给工具；两条路径共用 `TurnState` 与 `_finalize_safely`。
+- `chat_service.py`：工具由后端按 `TOOLS_ENABLED` 自动启用，模型按需调用；带附件时先做 P1 预检索，再保留 `document_search` 供模型补充；配置为空时回落 P1。两条路径共用 `TurnState` 与 `_finalize_safely`。
 - `tool_runs`：迁移 `c1d2e3f4a5b6`；只写终态，记录参数摘要、结果摘要、状态、耗时、错误码。
-- 前端：`agent_mode` 请求字段与"工具模式"开关；`ToolStatus.vue` 支持多工具名、参数摘要、耗时、失败/超时；持久化终态从 `metadata_json.tool_statuses` 恢复。
+- 前端：`ToolStatus.vue` 支持多工具名、参数摘要、耗时、失败/超时；持久化终态从 `metadata_json.tool_statuses` 恢复。工具模式开关已移除，是否调用工具由后端模型决定。
 - 评测与测试：`scripts/eval_p2.py` + `tests/fixtures/eval/p2_cases.jsonl`（11 场景），真实结果见 `docs/P2-EVALUATION.md`；协议细节见 `docs/AGENT-TOOL-PROTOCOL.md`。
 
 ### 6.2 Agent 循环与边界
@@ -224,7 +227,7 @@
 
 ### 6.4 记忆与上下文
 
-- 记忆是上下文来源，也可作为工具；默认关闭、最小化存储、可删除。
+- 记忆是上下文来源；P3 简化版默认开启、最小化存储、只提供清空全部（可关闭）。
 - 上下文预算：系统提示词 + 历史 + 文件片段 + 网页 + 记忆，统一裁剪。
 - 工具结果和网页内容都视为不可信数据，不能覆盖系统指令。
 
@@ -243,8 +246,9 @@
 
 ### 6.7 MCP 与插件（P6）
 
-- MCP 客户端接入外部工具，工具描述/权限/超时与本地工具统一。
-- 插件必须有 manifest、权限声明、启停开关和审计日志。
+- **已实现切片**：官方 `mcp` SDK 的 Stdio 客户端；每个 server 一个 worker 独占会话；tools/resources/prompts 适配成统一 `Tool`；`mcp__server__tool` 命名；`tool_status`/`tool_runs` 审计；operator 配置 + per-server allowlist。
+- 安全边界：MCP 进程由 operator 配置，模型不能提供命令；子进程只继承安全 env allowlist；工具结果/资源不可信，prompt 模板不得覆盖系统规则。
+- 未做：HTTP/SSE/WebSocket 传输、OAuth/远程鉴权、插件 manifest、工作模式、多 Agent、per-user 隔离。
 - 先做单 Agent + MCP，再做工作模式/多 Agent。
 
 ## 7. 质量与评测
@@ -280,13 +284,13 @@
 - 文件 RAG 是关键词检索（中文二元组 + IDF + 标题路径），同义改写/跨语言召回仍有限；扫描件/图片不 OCR。
 - 联网搜索正文依赖 Tavily `raw_content`；SerpApi 备源仍只有摘要；宽泛新闻可能只返回单一媒体，模型需明确说明来源不足；没有自建页面抓取器（避免 SSRF）。
 - 旧上传不会自动重索引，解析/切块改进只影响新上传。
-- 图片理解、语音、长期记忆仍在计划中（P3–P4）；Agent 工具已完成 P2。
+- 长期记忆（简化版）与“帮我写作”模式已完成 P3；图片理解、语音、翻译/其他创作模式、自定义指令仍在计划中；Agent 工具已完成 P2。
 - 前端缺分页加载、组件/E2E 测试；无 CI。
 
 ## 8. 非功能要求
 
 - **安全**：密钥只在后端；上传校验扩展名/MIME/大小；服务端生成存储名；不执行用户代码；越权统一 404。
-- **隐私**：记忆默认关闭；按 `user_id` 过滤；未完成认证/限流/HTTPS 前不公开给多人使用。
+- **隐私**：记忆默认开启（可在设置页关闭/清空）；按 `user_id` 过滤；未完成认证/限流/HTTPS 前不公开给多人使用。
 - **稳定性**：模型/搜索有超时与异常归一化；SSE 断开取消上游并标记中断；工具循环有步数/超时。
 - **成本**：限制文件大小、片段数、搜索结果数、上下文预算、最大输出 token；记录用量；错误不泄露密钥。
 - **可维护性**：API/服务/仓储/适配器分离；迁移管理表结构；文档与代码状态同步。
@@ -325,7 +329,7 @@
 | 文件存储 | 已确定（本地） | 云部署时换对象存储 adapter |
 | 部署 | 开放 | P5 再定云服务器/域名/HTTPS/备份 |
 | UI 组件库 | 开放 | 原生 CSS 够用则先不引入 |
-| MCP | 开放 | P6 评估客户端/工具接入 |
+| MCP | Stdio 已接入 | HTTP 传输/插件/多用户隔离待评估 |
 
 ## 12. 风险与开放问题
 

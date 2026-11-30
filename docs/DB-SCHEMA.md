@@ -28,13 +28,17 @@ users 1 ── 1 user_settings
 
 本地初始化创建一条开发用户。未实现密码登录前不能把空密码字段解释为安全账号。
 
-### `user_settings` — 用户设置
+### `user_settings` — 用户设置（P3 已实现，迁移 `d2e3f4a5b6c7`）
 
-- `user_id BIGINT UNSIGNED PK, FK -> users.id`
-- `memory_enabled BOOLEAN NOT NULL DEFAULT FALSE`
-- `settings_json JSON NULL`
+- `user_id BIGINT UNSIGNED PK, FK -> users.id ON DELETE CASCADE`
+- `memory_enabled BOOLEAN NOT NULL DEFAULT TRUE`：**默认开启**；没有行也视为开启
+- `memory_last_extracted_message_id BIGINT UNSIGNED NULL`：提炼游标（最后处理的用户消息 id）
+- `memory_last_extracted_at DATETIME(3) NULL`：提炼节流时间；失败也会更新
+- `settings_json JSON NULL`：预留实验性偏好
 - `created_at DATETIME(3) NOT NULL`
 - `updated_at DATETIME(3) NOT NULL`
+
+P3 简化版没有自定义指令列；设置页只有记忆开关与“清空全部记忆”。
 
 ### `conversations` — 会话
 
@@ -92,19 +96,23 @@ users 1 ── 1 user_settings
 
 首版对检索候选执行关键词重合度评分（中文二元组 + 英文/代码词，覆盖率/词频/短语/文件名加权）；表结构不意味着已经接入 embedding 或向量数据库。当前实现没有全文索引，候选块按用户与附件范围取出后在应用层打分。
 
-### `user_memories` — 长期记忆
+### `user_memories` — 长期记忆（P3 已实现，迁移 `d2e3f4a5b6c7`）
 
 - `id BIGINT UNSIGNED PK AUTO_INCREMENT`
-- `user_id BIGINT UNSIGNED NOT NULL FK -> users.id`
-- `content TEXT NOT NULL`
-- `category VARCHAR(50) NULL`：例如 preference、goal、project
+- `user_id BIGINT UNSIGNED NOT NULL FK -> users.id ON DELETE CASCADE`
+- `content VARCHAR(500) NOT NULL`：一条记忆只放一个稳定事实
+- `content_hash CHAR(64) NOT NULL`：规范化内容的 SHA-256，用于并发下的精确去重
+- `category VARCHAR(50) NOT NULL DEFAULT 'other'`：`preference`、`goal`、`project`、`fact`、`other`
 - `importance DECIMAL(3,2) NOT NULL DEFAULT 0.50`
-- `source_conversation_id BIGINT UNSIGNED NULL FK -> conversations.id`
+- `source_conversation_id BIGINT UNSIGNED NULL FK -> conversations.id ON DELETE SET NULL`：删会话不删长期记忆
 - `is_active BOOLEAN NOT NULL DEFAULT TRUE`
 - `created_at DATETIME(3) NOT NULL`
 - `updated_at DATETIME(3) NOT NULL`
 - `last_used_at DATETIME(3) NULL`
 - 索引：`(user_id, is_active, updated_at)`
+- 唯一索引：`(user_id, content_hash)`
+
+P3 简化版没有逐条查看/编辑/删除接口，只提供 `DELETE /api/v1/memories` 清空全部。
 
 ### `tool_runs` — Agent 工具运行记录
 

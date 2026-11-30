@@ -24,16 +24,18 @@
   "streaming": true,
   "vision": false,
   "tool_calling": true,
-  "agent_mode": true,
   "web_search": true,
   "document_qa": true,
-  "memory": false
+  "memory": true,
+  "mcp": true
 }
 ```
 
+`memory=true` 表示记忆功能已实现；用户是否开启由 `GET /api/v1/settings` 的 `memory_enabled` 决定，而不是由 capabilities 决定。`mcp=true` 表示 MCP 功能已实现；是否启用、有哪些 server 由 `GET /api/v1/mcp/servers` 反映。
+
 以上仅是返回结构示例，不代表任何未配置服务当前可用。`web_search` 按后端是否配置了 Tavily/SerpApi 的 API Key 返回；未配置时为 `false`，前端应据此禁用联网搜索开关。
 
-`tool_calling` 由当前模型 provider 推导（mock/deepseek 现在为 `true`）；`agent_mode` 表示后端是否启用了工具且有文本聊天能力，前端据此决定"工具模式"开关是否可用。模型不支持原生 tool calling 时仍可用 `agent_mode`，服务端会走结构化输出兜底。
+`tool_calling` 由当前模型 provider 推导（mock/deepseek 现在为 `true`）。工具能力由后端按 `TOOLS_ENABLED` 自动装配，前端不再暴露"工具模式"开关；模型不支持原生 tool calling 时，服务端会走结构化输出兜底。
 
 ### `GET /api/v1/tools`
 
@@ -54,10 +56,37 @@
 }
 ```
 
-- 只列出 `TOOLS_ENABLED` 白名单内的工具；留空时返回空数组。
-- `parameters` 是 Pydantic 生成的 JSON Schema，与注册表实际校验规则同源。
-- `available` 是当前配置下的可用性（例如未配置搜索 key 时 `web_search` 为 `false`），不可用时 `unavailable_reason` 说明原因。
+- 列出 `TOOLS_ENABLED` 白名单内的本地工具；`MCP_ENABLED=true` 时还包含 MCP 工具（命名 `mcp__<server>__<tool>`）和资源/prompt 元工具。`TOOLS_ENABLED` 与 `MCP_ENABLED` 相互独立。
+- `parameters` 是 JSON Schema：本地工具由 Pydantic 生成，MCP 工具使用 server 的 `inputSchema`。
+- `available` 是当前配置下的可用性（例如未配置搜索 key 时 `web_search` 为 `false`，MCP server 未就绪时对应工具为 `false`），不可用时 `unavailable_reason` 说明原因。
 - 没有工具执行端点：工具调用由服务端 agent 循环决定，不通过 HTTP 暴露。
+
+### `GET /api/v1/mcp/servers`
+
+只读 MCP server 状态；不返回 command/args/env 等可能包含本地路径或密钥的配置。
+
+```json
+{
+  "enabled": true,
+  "config_error": null,
+  "servers": [
+    {
+      "name": "demo",
+      "state": "ready",
+      "description": "离线演示 MCP server",
+      "tool_count": 4,
+      "resource_count": 2,
+      "prompt_count": 1,
+      "tools": ["echo", "add", "fail", "slow"],
+      "error": null
+    }
+  ]
+}
+```
+
+- `state`：`disabled`、`starting`、`ready`、`failed`、`stopped`。
+- `MCP_ENABLED=false` 时仍可读取配置并展示 `disabled` server；不启动子进程。
+- 没有 MCP 启停/编辑/执行端点；配置在 `backend/mcp_servers.json`，工具调用由 Agent 循环完成。
 
 ## 会话和消息
 
@@ -84,24 +113,27 @@
 
 ```json
 {
-  "content": "总结这份资料，并指出关键结论",
+  "content": "写一篇 300 字的关于秋天的散文",
   "attachment_ids": [123],
-  "mode": "summarize",
-  "search_mode": "auto",
-  "agent_mode": "auto"
+  "mode": "write",
+  "search_mode": "off"
 }
 ```
 
-`mode` 允许值建议：`chat`、`write`、`polish`、`summarize`、`translate`、`brainstorm`、`study`。`search_mode` 为 `auto` 或 `off`，**默认 `off`**：只有用户显式打开联网搜索时才把问题发送给第三方搜索服务。`auto` 需要后端配置 `SEARCH_PROVIDER` 与对应 API Key；未配置、超时、鉴权失败或空结果都不会中断聊天，只会通过 `tool_status` 和提示词明确告知，不伪造来源。用户启用长期记忆后，服务端才可以读取/写入记忆。该请求保存用户消息，并通过 SSE 返回助手回复。
+`mode` 允许值：`chat`、`write`、`polish`、`summarize`、`translate`、`brainstorm`、`study`；**本轮只有 `chat` 和 `write` 有实际行为**。`write` 是单一“帮我写作”模式，覆盖文章创作、润色、续写、大纲生成、总结五类意图（由用户输入决定，不再分子模式）；翻译本轮不做。其他 mode 会被校验但不改变提示词，按基础聊天处理。`write` 会写入用户消息 `metadata_json.mode`，`regenerate` 自动继承；写作模式走 P1 路径、禁用 Agent/MCP 工具，但附件 RAG 和联网搜索仍可用。
 
-`agent_mode` 为 `auto` 或 `off`，**默认 `off`**：
-- `off`：保持 P1 预检索行为（附件片段与联网结果在调用模型前注入）。
-- `auto`：跳过预检索，由模型按工具 schema 决定调用 `calculator` / `document_search` / `web_search`；`search_mode=auto` 时才向模型暴露 `web_search`，没有附件时不暴露 `document_search`。
+`search_mode` 为 `auto` 或 `off`，**默认 `off`**：只有用户显式打开联网搜索时才把问题发送给第三方搜索服务。`auto` 需要后端配置 `SEARCH_PROVIDER` 与对应 API Key；未配置、超时、鉴权失败或空结果都不会中断聊天，只会通过 `tool_status` 和提示词明确告知，不伪造来源。长期记忆**默认开启**：服务端会按相关性/重要度注入已有记忆，并在回答结束后异步提炼新记忆；用户在设置页关闭后停止注入与提炼。该请求保存用户消息，并通过 SSE 返回助手回复。
+
+工具是否可用由后端配置决定（`TOOLS_ENABLED`），不再由请求指定：
+- `TOOLS_ENABLED` 非空时走工具循环，模型按工具 schema 决定本轮是否调用 `calculator` / `document_search` / `web_search`。
+- `TOOLS_ENABLED` 为空时回落 P1 预检索路径。
+- `search_mode=auto` 只**授权**联网搜索：此时才向模型暴露 `web_search`，是否真的搜索由模型判断；`off` 时工具不可见，模型调用会被拒绝并回填失败。
+- 带附件的轮次先做确定性预检索并把片段注入提示词，同时保留 `document_search` 供模型补充检索。
 - 工具调用有 `AGENT_MAX_TOOL_CALLS` 次数上限与 `AGENT_TOTAL_TIMEOUT_SECONDS` 总超时；工具失败、参数错误、未知工具都会作为 tool 结果回填模型后继续，不中断聊天。
 - 模型不支持原生 tool calling 时，服务端走结构化 JSON 协议兜底，对外事件格式不变。
-- 重新生成没有请求体，`agent_mode` / `search_mode` / 附件从最后一条用户消息的 `metadata_json` 继承。
+- 重新生成没有请求体，`search_mode` / 附件 / `mode` 从最后一条用户消息的 `metadata_json` 继承；写作模式重新生成仍禁用 Agent/MCP 工具，普通聊天按当前配置决定工具能力。
 
-`attachment_ids` 只接受当前用户自己的文件，去重后最多 10 个；**只有这些文件参与本轮检索**（`agent_mode=auto` 时只有这些文件可被 `document_search` 检索），不携带附件时不启用 RAG。附件属于其他会话、不存在或不属于当前用户时返回 404；文件已解析失败时不会阻断聊天，只会跳过检索并在提示词中说明资料不足。
+`attachment_ids` 只接受当前用户自己的文件，去重后最多 10 个；**只有这些文件参与本轮检索**（`document_search` 也只能检索这些文件），不携带附件时不启用 RAG。附件属于其他会话、不存在或不属于当前用户时返回 404；文件已解析失败时不会阻断聊天，只会跳过检索并在提示词中说明资料不足。
 
 SSE 事件约定：
 
@@ -128,14 +160,14 @@ event: message_end
 data: {"finish_reason":"stop","usage":{"input_tokens":0,"output_tokens":0}}
 ```
 
-`source` 默认在 `message_start` 之后、首个 `token` 之前逐条发出，顺序即检索排名：文件来源在前，联网来源在后。`agent_mode=auto` 时来源会在工具执行完成后立即发出，因此可能出现在 `token` 之间；重复来源只发一次，文件片段按 `(file_id, chunk_index)` 去重并全局连续编号。文件来源没有下载端点，`url` 固定为 `null`；联网来源 `url` 必填，并携带 `domain`、规范化后的 `published_date` 与本地排序分数 `score`。文件来源的 `excerpt_number` / `citation_label` 对应提示词里的 `[资料 N]`，只返回实际进入提示词的片段。助手消息的 `metadata_json.sources` 保存同一批来源，`metadata_json.tool_statuses` 保存工具终态（`done`/`empty`/`unavailable`/`failed`），`metadata_json.citation_report` 记录回答中 `[资料 N]` 的引用校验结果；`agent_mode=auto` 时 `metadata_json.agent` 记录 `steps` / `tool_calls` / `limit_reached`；刷新历史后可恢复展示。`running` 只是流式瞬态事件，不落库。搜索失败或空结果时不会产生 web `source`。
+`source` 默认在 `message_start` 之后、首个 `token` 之前逐条发出，顺序即检索排名：文件来源在前。带附件时的预检索来源在首个 token 前发出；工具（`document_search` / `web_search`）产生的来源在工具执行完成后立即发出，因此可能出现在 `token` 之间。重复来源只发一次，文件片段按 `(file_id, chunk_index)` 去重并全局连续编号。文件来源没有下载端点，`url` 固定为 `null`；联网来源 `url` 必填，并携带 `domain`、规范化后的 `published_date` 与本地排序分数 `score`。文件来源的 `excerpt_number` / `citation_label` 对应提示词里的 `[资料 N]`，只返回实际进入提示词的片段。助手消息的 `metadata_json.sources` 保存同一批来源，`metadata_json.tool_statuses` 保存工具终态（`done`/`empty`/`unavailable`/`failed`），`metadata_json.citation_report` 记录回答中 `[资料 N]` 的引用校验结果；走工具循环时 `metadata_json.agent` 记录 `steps` / `tool_calls` / `limit_reached`；注入记忆时 `metadata_json.memory` 记录 `{ "ids": [...], "count": N }`；刷新历史后可恢复展示。`running` 只是流式瞬态事件，不落库。搜索失败或空结果时不会产生 web `source`。
 
 `tool_status` 在 agent 模式下会按工具调用逐个出现，字段：
 - `call_id`：本轮调用 id，`running` 与终态配对；
 - `arguments_summary`：参数摘要（已截断，不是完整 JSON）；
 - `duration_ms`：执行耗时；
-- `error_code`：失败原因，例如 `invalid_arguments`、`unknown_tool`、`tool_budget_exceeded`、`timeout`、工具自定义 code。
-超时统一用 `status="failed"` + `error_code="timeout"` 表示。`tool_runs` 表记录每次工具执行的终态（`success`/`failed`/`timeout`），不写 `running`。
+- `error_code`：失败原因，例如 `invalid_arguments`、`unknown_tool`、`tool_budget_exceeded`、`timeout`、MCP 的 `mcp_server_unavailable` / `mcp_tool_error` / `mcp_protocol_error` / `mcp_resource_not_allowed` / `mcp_prompt_not_allowed`，以及工具自定义 code。
+超时统一用 `status="failed"` + `error_code="timeout"` 表示。`tool_runs` 表记录每次工具执行的终态（`success`/`failed`/`timeout`），不写 `running`。MCP 工具名形如 `mcp__demo__echo`，终态事件 `provider` 为 `mcp:demo`。
 
 `tool_budget_exceeded` 只在**模型一次响应请求的调用数超过剩余预算**时出现；恰好用完 `AGENT_MAX_TOOL_CALLS` 不会出现该错误码，而是结束循环、追加一次无工具收口调用，并在回答末尾说明原因；助手 metadata 的 `agent.limit_reached` 会记录该情况。
 
@@ -172,22 +204,47 @@ data: {"finish_reason":"stop","usage":{"input_tokens":0,"output_tokens":0}}
 ### `DELETE /api/v1/files/{file_id}`
 先检查归属，删除文件元数据、关联分块与服务器文件，返回 `204`。删除会话时，其附件、分块与磁盘文件会级联删除。
 
-## 记忆与设置
+## 记忆与设置（P3 简化版）
 
-### `GET /api/v1/settings/memory`
-返回 `{ "enabled": false }` 等状态。
+P3 只做长期记忆 + 设置页开关；没有自定义指令、记忆列表、单条编辑/删除。
 
-### `PUT /api/v1/settings/memory`
-请求 `{ "enabled": true }`。默认 `false`。关闭之后停止新增及注入记忆；是否清除已保存内容由独立确认操作决定。
+### `GET /api/v1/settings`
+返回：
 
-### `GET /api/v1/memories?page=1&page_size=20`
-列出当前用户记忆。
+```json
+{ "memory_enabled": true, "memory_total": 3, "memory_active": 3 }
+```
 
-### `PATCH /api/v1/memories/{memory_id}`
-修改记忆内容/分类/启用状态。
+- 长期记忆**默认开启**：没有 `user_settings` 行也返回 `true`；GET 是只读的，不会创建行。
+- `memory_total` / `memory_active` 是当前用户的记忆条数，用于设置页展示。
 
-### `DELETE /api/v1/memories/{memory_id}`
-删除一条记忆。
+### `PATCH /api/v1/settings`
+
+```json
+{ "memory_enabled": false }
+```
+
+- 只接受 `memory_enabled`；空 body 原样返回当前设置。
+- 关闭后停止注入与后台提炼，**不删除**已保存记忆。
+- 重新开启后旧记忆恢复注入。
+
+### `DELETE /api/v1/memories`
+清空当前用户的全部记忆（活跃 + 停用），返回：
+
+```json
+{ "deleted": 6 }
+```
+
+前端需二次确认。没有 `GET /memories`、`POST /memories`、单条 `PATCH/DELETE`。
+
+### 记忆提炼与注入
+
+- 默认开启；关闭后不注入、不提炼。
+- 每轮回答结束后检查：至少累计 2 条新用户消息、且距上次提炼 ≥60 秒，才额外调用一次模型。
+- 每次最多新增 3 条；每个用户最多 100 条活跃记忆；达到上限后自动提炼静默跳过。
+- 注入策略：最多 3 条高重要度记忆（importance ≥ 0.7）保底 + 最多 2 条关键词相关记忆；总量受 1200 字符预算限制。
+- 只保存稳定偏好/目标/项目/事实；不保存整段对话、凭据或助手自己的话。
+- 提炼失败只记日志，不产生 SSE 错误，不影响聊天。
 
 ## 未来接口（不进入首版）
 

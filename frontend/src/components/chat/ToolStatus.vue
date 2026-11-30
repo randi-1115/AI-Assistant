@@ -1,13 +1,8 @@
 <script setup lang="ts">
 import type { ToolStatusPayload } from '../../types/chat'
+import { toolDisplayName } from '../../utils/tool-label'
 
 defineProps<{ statuses: ToolStatusPayload[] }>()
-
-const TOOL_LABELS: Record<string, string> = {
-  calculator: '计算器',
-  document_search: '文档检索',
-  web_search: '联网搜索',
-}
 
 const FALLBACK: Record<string, string> = {
   running: '正在执行…',
@@ -15,10 +10,6 @@ const FALLBACK: Record<string, string> = {
   empty: '没有找到结果',
   unavailable: '当前不可用',
   failed: '执行失败',
-}
-
-function toolLabel(name: string): string {
-  return TOOL_LABELS[name] ?? name
 }
 
 function statusText(status: ToolStatusPayload): string {
@@ -49,7 +40,7 @@ function summaryText(value?: string | null): string {
       :class="`status-${status.status}`"
       :title="status.error_code ? `错误码：${status.error_code}` : undefined"
     >
-      <span class="tool-status-name">{{ toolLabel(status.tool) }}</span>
+      <span class="tool-status-name">{{ toolDisplayName(status.tool, status.provider) }}</span>
       <span v-if="summaryText(status.arguments_summary)" class="tool-status-args">
         {{ summaryText(status.arguments_summary) }}
       </span>

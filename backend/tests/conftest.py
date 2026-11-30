@@ -44,6 +44,13 @@ if _test_database_url:
     os.environ["AGENT_TOTAL_TIMEOUT_SECONDS"] = "90"
     os.environ["TOOL_TIMEOUT_SECONDS"] = "15"
     os.environ["SEARCH_TOTAL_TIMEOUT_SECONDS"] = "12"
+    # P3 记忆的确定性测试配置：默认开启；间隔设为 0，需要测节流的用例再改回 60。
+    os.environ["MEMORY_EXTRACTION_MIN_INTERVAL_SECONDS"] = "0"
+    os.environ["MEMORY_EXTRACTION_MIN_USER_MESSAGES"] = "2"
+    os.environ["MEMORY_EXTRACTION_MAX_ITEMS"] = "3"
+    os.environ["MEMORY_INJECTION_MAX_CHARS"] = "1200"
+    # P6：测试默认不启动任何 MCP 子进程；MCP 用例显式构造 manager。
+    os.environ["MCP_ENABLED"] = "false"
     # 让后续 get_settings() 重新读取上面这些覆盖值。
     get_settings.cache_clear()
 

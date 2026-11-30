@@ -24,7 +24,12 @@ from typing import Any
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.ai.prompts.system import AGENT_TOOL_PROMPT, TITLE_SYSTEM_PROMPT, get_system_prompt
+from app.ai.prompts.system import (
+    AGENT_TOOL_PROMPT,
+    MCP_TOOL_PROMPT,
+    TITLE_SYSTEM_PROMPT,
+    get_system_prompt,
+)
 from app.ai.providers.base import ChatMessage, ChatOptions, LLMProvider, ROLE_USER
 from app.core.config import Settings, get_settings
 from app.core.errors import (
@@ -57,7 +62,7 @@ from app.repositories.message_repo import (
     STATUS_STREAMING,
     MessageRepository,
 )
-from app.schemas.chat import dump_usage
+from app.schemas.chat import ChatMode, dump_usage
 from app.search.pipeline import (
     build_web_block,
     build_web_empty_block,
@@ -69,6 +74,7 @@ from app.search.service import SearchOutcome, SearchService
 from app.services.agent_service import AgentService, AgentTurnContext, TurnState
 from app.services.context_builder import build_context
 from app.services.file_service import attachment_snapshot
+from app.services.memory_service import MemoryExtractionService, load_memory_context
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +110,14 @@ class PreparedTurn:
     query: str = ""
     search_mode: str = "off"
     agent_mode: str = "off"
+    # 本轮是否处于记忆开启状态；用于决定流结束后是否调度后台提炼。
+    memory_enabled: bool = False
+    # 本轮实际注入的记忆 id；只写 metadata，不做聊天 UI。
+    memory_ids: list[int] = field(default_factory=list)
+    # 本轮是否有可用的 MCP 工具；用于系统提示词和测试。
+    mcp_enabled: bool = False
+    # 本轮模式：chat / write；写入用户消息 metadata，重新生成继承。
+    mode: str = ChatMode.CHAT.value
 
 
 def fallback_title(content: str) -> str:
@@ -123,9 +137,23 @@ def clean_generated_title(raw: str) -> str:
     return title[:MAX_TITLE_CHARS]
 
 
-def _normalize_agent_mode(raw: str, settings: Settings) -> str:
-    """没有启用任何工具时，agent 模式没有意义，直接按 off 处理。"""
-    return "auto" if raw == "auto" and settings.tools_enabled_names else "off"
+def _normalize_chat_mode(raw: object) -> str:
+    """只接受 ChatMode 合法值；非法/缺失回退普通聊天。"""
+    try:
+        return ChatMode(raw).value
+    except (TypeError, ValueError):
+        return ChatMode.CHAT.value
+
+
+def _normalize_agent_mode(raw: str, settings: Settings, *, mcp_tools: bool = False) -> str:
+    """由后端配置决定本轮是否走工具循环。
+
+    请求不再携带 agent_mode：本地 `TOOLS_ENABLED` 非空，或有可用的 MCP 工具
+    就启用工具循环，由模型通过 function calling 决定这一轮调不调工具；
+    两者都没有时回落 P1。
+    """
+    has_tools = bool(settings.tools_enabled_names) or mcp_tools
+    return "auto" if raw == "auto" and has_tools else "off"
 
 
 def _compose_system_prompt(
@@ -133,18 +161,33 @@ def _compose_system_prompt(
     rag_block: str | None,
     agent_mode: str,
     attachment_count: int,
+    memory_block: str | None = None,
+    mcp_enabled: bool = False,
+    mode: str = ChatMode.CHAT.value,
 ) -> str:
-    system_prompt = get_system_prompt("chat")
+    system_prompt = get_system_prompt(mode)
+    if memory_block:
+        system_prompt = f"{system_prompt}\n\n{memory_block}"
     if rag_block:
         system_prompt = f"{system_prompt}\n\n{rag_block}"
     if agent_mode == "auto":
         system_prompt = f"{system_prompt}\n\n{AGENT_TOOL_PROMPT}"
+        if mcp_enabled:
+            system_prompt = f"{system_prompt}\n\n{MCP_TOOL_PROMPT}"
         if attachment_count:
-            system_prompt += (
-                f"\n\n本轮消息附带了 {attachment_count} 个文件；"
-                "需要文件内容时请调用 document_search 工具，"
-                "不要凭空假设文件内容。"
-            )
+            if rag_block:
+                # 混合检索：预检索片段已经注入，工具只用于补充。
+                system_prompt += (
+                    f"\n\n本轮消息附带了 {attachment_count} 个文件；"
+                    "相关片段已在上方提供。如果这些片段不足以回答问题，"
+                    "可以调用 document_search 补充检索；不要凭空假设文件内容。"
+                )
+            else:
+                system_prompt += (
+                    f"\n\n本轮消息附带了 {attachment_count} 个文件；"
+                    "需要文件内容时请调用 document_search 工具，"
+                    "不要凭空假设文件内容。"
+                )
     return system_prompt
 
 
@@ -169,17 +212,23 @@ class ChatService:
         session_factory: async_sessionmaker[AsyncSession] = SessionLocal,
         options_factory: Callable[[], ChatOptions] | None = None,
         search_service: SearchService | None = None,
+        mcp_manager: Any | None = None,
     ) -> None:
         self.provider = provider
         self.session_factory = session_factory
         self._options_factory = options_factory or self._default_options
         self.search_service = search_service or SearchService(get_settings())
+        self.mcp_manager = mcp_manager
         self.agent_service = AgentService(
             provider,
             self.search_service,
             get_settings(),
             session_factory=session_factory,
             options_factory=self._options_factory,
+            mcp_manager=mcp_manager,
+        )
+        self.memory_extraction = MemoryExtractionService(
+            provider, session_factory=session_factory
         )
 
     @staticmethod
@@ -203,15 +252,15 @@ class ChatService:
         query: str,
         attachment_ids: list[int] | None,
         strict: bool,
-        retrieve: bool = True,
     ) -> tuple[list[Attachment], list[dict[str, Any]], str | None]:
         """校验附件、检索片段、组装提示词块。
 
         strict=True（新消息）：不存在/别人的/跨会话的附件直接 404。
         strict=False（重新生成）：跳过已删除或已解绑的附件，不让历史附件
         阻止重新生成。
-        retrieve=False（agent 模式）：仍然校验/绑定附件，但跳过检索——
-        文件内容改由 document_search 工具按需检索。
+
+        只要附件就做预检索：确定性片段先注入提示词，模型仍可调用
+        document_search 补充检索（混合检索）。
         """
         deduped: list[int] = []
         seen: set[int] = set()
@@ -256,9 +305,6 @@ class ChatService:
                 if attachment.id in unclaimed:
                     attachment.conversation_id = conversation_id
 
-        if not retrieve:
-            return scoped, [], None
-
         ready_ids = [
             attachment.id for attachment in scoped if attachment.parse_status == PARSE_READY
         ]
@@ -294,11 +340,20 @@ class ChatService:
         content: str,
         attachment_ids: list[int] | None = None,
         search_mode: str = "off",
-        agent_mode: str = "off",
+        mode: str = ChatMode.CHAT.value,
     ) -> PreparedTurn:
         settings = get_settings()
         search_mode = "auto" if search_mode == "auto" else "off"
-        agent_mode = _normalize_agent_mode(agent_mode, settings)
+        chat_mode = _normalize_chat_mode(mode)
+        creative = chat_mode != ChatMode.CHAT.value
+        # 不再由请求选择：本地工具或 MCP 工具可用即走工具循环，模型按需调用。
+        # 创作模式禁用 Agent/MCP 工具，走 P1 路径，但附件 RAG/联网搜索仍可用。
+        mcp_enabled = bool(self.mcp_manager and self.mcp_manager.has_tools)
+        agent_mode = (
+            "off"
+            if creative
+            else _normalize_agent_mode("auto", settings, mcp_tools=mcp_enabled)
+        )
         async with self.session_factory() as session:
             conversations = ConversationRepository(session)
             conversation = await conversations.get_owned(conversation_id, user_id)
@@ -306,7 +361,7 @@ class ChatService:
                 raise ConversationNotFound()
 
             # 先检索，再写消息：检索失败不会留下孤儿消息。
-            # agent 模式下文件内容交给 document_search 工具按需检索。
+            # 混合检索：预检索片段先注入提示词，模型还可调用 document_search 补充。
             attachments, sources, rag_block = await self._prepare_rag(
                 session=session,
                 settings=settings,
@@ -315,7 +370,6 @@ class ChatService:
                 query=content,
                 attachment_ids=attachment_ids,
                 strict=True,
-                retrieve=agent_mode != "auto",
             )
 
             messages = MessageRepository(session)
@@ -327,6 +381,7 @@ class ChatService:
             user_metadata: dict[str, Any] = {
                 "search_mode": search_mode,
                 "agent_mode": agent_mode,
+                "mode": chat_mode,
             }
             if attachments:
                 user_metadata["attachments"] = [
@@ -345,12 +400,19 @@ class ChatService:
             await conversations.touch(conversation_id)
 
             history = await messages.list_recent(conversation_id, limit=HISTORY_FETCH_LIMIT)
+            # 与消息同事务读取/标记记忆：关闭时返回空；默认开启（无 settings 行）。
+            memory_context = await load_memory_context(
+                session, user_id=user_id, query=content
+            )
             await session.commit()
 
         system_prompt = _compose_system_prompt(
             rag_block=rag_block,
             agent_mode=agent_mode,
             attachment_count=len(attachments),
+            memory_block=memory_context.block or None,
+            mcp_enabled=mcp_enabled,
+            mode=chat_mode,
         )
         provider_messages = build_context(
             history,
@@ -377,6 +439,10 @@ class ChatService:
             query=content,
             search_mode=search_mode,
             agent_mode=agent_mode,
+            memory_enabled=memory_context.enabled,
+            memory_ids=memory_context.ids,
+            mcp_enabled=mcp_enabled,
+            mode=chat_mode,
         )
 
     async def prepare_regenerate(self, *, conversation_id: int, user_id: int) -> PreparedTurn:
@@ -405,8 +471,17 @@ class ChatService:
             ]
             raw_mode = (last_user.metadata_json or {}).get("search_mode", "off")
             search_mode = "auto" if raw_mode == "auto" else "off"
-            raw_agent = (last_user.metadata_json or {}).get("agent_mode", "off")
-            agent_mode = _normalize_agent_mode(raw_agent, settings)
+            chat_mode = _normalize_chat_mode(
+                (last_user.metadata_json or {}).get("mode", ChatMode.CHAT.value)
+            )
+            creative = chat_mode != ChatMode.CHAT.value
+            # 旧消息里的 agent_mode 不再参与决策；创作模式重新生成仍禁用工具。
+            mcp_enabled = bool(self.mcp_manager and self.mcp_manager.has_tools)
+            agent_mode = (
+                "off"
+                if creative
+                else _normalize_agent_mode("auto", settings, mcp_tools=mcp_enabled)
+            )
             scoped, sources, rag_block = await self._prepare_rag(
                 session=session,
                 settings=settings,
@@ -415,7 +490,6 @@ class ChatService:
                 query=last_user.content or "",
                 attachment_ids=attachment_ids,
                 strict=False,
-                retrieve=agent_mode != "auto",
             )
 
             # 硬删旧的助手回答：保持 messages.id 单调，也避免多轮重新生成后
@@ -430,12 +504,19 @@ class ChatService:
             history = await messages.list_recent(
                 conversation_id, limit=HISTORY_FETCH_LIMIT, max_id=last_user.id
             )
+            # 重新生成也使用当前开关/当前记忆，而不是重新生成时的旧快照。
+            memory_context = await load_memory_context(
+                session, user_id=user_id, query=last_user.content or ""
+            )
             await session.commit()
 
         system_prompt = _compose_system_prompt(
             rag_block=rag_block,
             agent_mode=agent_mode,
             attachment_count=len(scoped),
+            memory_block=memory_context.block or None,
+            mcp_enabled=mcp_enabled,
+            mode=chat_mode,
         )
         provider_messages = build_context(
             history,
@@ -463,6 +544,10 @@ class ChatService:
             query=last_user.content or "",
             search_mode=search_mode,
             agent_mode=agent_mode,
+            memory_enabled=memory_context.enabled,
+            memory_ids=memory_context.ids,
+            mcp_enabled=mcp_enabled,
+            mode=chat_mode,
         )
 
     # --- 流式执行 ---
@@ -558,7 +643,15 @@ class ChatService:
     async def _run_agent(
         self, state: TurnState, prepared: PreparedTurn, request: Request
     ) -> AsyncIterator["ChatEvent"]:
-        """P2 执行器：把本轮交给 AgentService 的工具循环。"""
+        """P2 执行器：把本轮交给 AgentService 的工具循环。
+
+        混合检索：预检索片段已经进入 system prompt 和 state.sources，
+        这里要在模型输出 token 之前把它们逐条推给前端；工具来源仍由
+        AgentService 在执行后追加。
+        """
+        for source in prepared.sources:
+            yield "source", source
+
         context = AgentTurnContext(
             conversation_id=prepared.conversation_id,
             assistant_message_id=prepared.assistant_message_id,
@@ -682,6 +775,12 @@ class ChatService:
                 "tool_calls": state.tool_calls,
                 "limit_reached": state.limit_reached,
             }
+        # 只记录本轮实际注入了哪些记忆；聊天 UI 不展示，后续排查/演示可查。
+        if prepared.memory_ids:
+            metadata["memory"] = {
+                "ids": list(prepared.memory_ids),
+                "count": len(prepared.memory_ids),
+            }
 
         async def write() -> None:
             async with self.session_factory() as session:
@@ -705,6 +804,19 @@ class ChatService:
             logger.info("写库被取消，已交给后台任务完成 message_id=%s", prepared.assistant_message_id)
         except Exception:
             logger.exception("回填助手消息失败 message_id=%s", prepared.assistant_message_id)
+
+    # --- 长期记忆 ---
+
+    async def extract_memories(self, conversation_id: int, user_id: int) -> None:
+        """流结束后在 BackgroundTasks 里提炼记忆；失败绝不能影响聊天。"""
+        try:
+            await self.memory_extraction.extract_after_turn(
+                conversation_id=conversation_id, user_id=user_id
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("长期记忆提炼任务失败 conversation_id=%s", conversation_id)
 
     # --- 自动标题 ---
 

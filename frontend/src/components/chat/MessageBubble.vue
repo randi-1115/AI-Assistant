@@ -9,6 +9,7 @@ import {
   sourcesFromMetadata,
   toolStatusesFromMetadata,
 } from '../../utils/source'
+import { writingModeFromMetadata } from '../../utils/writing-mode'
 import SourceList from './SourceList.vue'
 import ToolStatus from './ToolStatus.vue'
 
@@ -21,6 +22,11 @@ const isUser = computed(() => props.message.role === 'user')
 const attachments = computed(() => attachmentsFromMetadata(props.message.metadata_json))
 const sources = computed(() => sourcesFromMetadata(props.message.metadata_json))
 const toolStatuses = computed(() => toolStatusesFromMetadata(props.message.metadata_json))
+const isWritingMessage = computed(
+  () =>
+    isUser.value &&
+    writingModeFromMetadata(props.message.metadata_json) === 'write',
+)
 
 // 用户消息按纯文本显示（用户写什么就是什么），只有助手回答走 Markdown。
 const renderedHtml = computed(() =>
@@ -49,15 +55,39 @@ async function copyContent(): Promise<void> {
     copied.value = false
   }, 1500)
 }
+
+/** 代码块复制走事件委托：Markdown 渲染出的 HTML 里带 .code-copy 按钮。 */
+async function handleContentClick(event: MouseEvent): Promise<void> {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>('.code-copy')
+  if (!button) return
+  const code = button.closest('.code-block')?.querySelector('pre code')?.textContent
+  if (!code) return
+  try {
+    await navigator.clipboard.writeText(code)
+  } catch {
+    return
+  }
+  const original = button.textContent
+  button.textContent = '已复制'
+  window.setTimeout(() => {
+    button.textContent = original
+  }, 1500)
+}
 </script>
 
 <template>
   <article class="bubble" :class="[isUser ? 'bubble-user' : 'bubble-assistant', `status-${message.status}`]">
     <div class="bubble-role">{{ isUser ? '我' : 'AI 助手' }}</div>
 
+    <div v-if="isWritingMessage" class="message-mode">帮我写作</div>
     <div v-if="isUser" class="bubble-content bubble-plain">{{ message.content }}</div>
     <!-- eslint-disable-next-line vue/no-v-html -- 内容经过 markdown-it（html:false）渲染，不透传原始 HTML -->
-    <div v-else class="bubble-content markdown-body" v-html="renderedHtml" />
+    <div
+      v-else
+      class="bubble-content markdown-body"
+      v-html="renderedHtml"
+      @click="handleContentClick"
+    />
 
     <div v-if="isUser && attachments.length" class="attachment-chips bubble-attachments">
       <span

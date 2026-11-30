@@ -15,6 +15,7 @@ from app.ai.providers.base import LLMProvider
 from app.ai.providers.registry import llm_provider_dep
 from app.api.deps import get_current_user_id
 from app.api.v1.sse import sse_stream
+from app.mcp.manager import MCPManager, get_mcp_manager
 from app.schemas.chat import ChatStreamRequest
 from app.search import SearchService, get_search_service
 from app.services.chat_service import ChatService, PreparedTurn
@@ -48,15 +49,16 @@ async def stream_message(
     user_id: int = Depends(get_current_user_id),
     provider: LLMProvider = Depends(llm_provider_dep),
     search: SearchService = Depends(get_search_service),
+    mcp_manager: MCPManager = Depends(get_mcp_manager),
 ) -> StreamingResponse:
-    service = ChatService(provider, search_service=search)
+    service = ChatService(provider, search_service=search, mcp_manager=mcp_manager)
     prepared = await service.prepare_send(
         conversation_id=conversation_id,
         user_id=user_id,
         content=payload.content,
         attachment_ids=payload.attachment_ids,
         search_mode=payload.search_mode.value,
-        agent_mode=payload.agent_mode.value,
+        mode=payload.mode.value,
     )
 
     # 首轮对话结束后自动起标题。用 BackgroundTasks 而不是 asyncio.create_task：
@@ -66,6 +68,11 @@ async def stream_message(
     if prepared.is_first_turn and prepared.title_is_default:
         background_tasks.add_task(
             service.generate_title, prepared.conversation_id, prepared.first_user_content
+        )
+    # 记忆默认开启；关闭时 prepared.memory_enabled 为 False，不付后台提炼成本。
+    if prepared.memory_enabled:
+        background_tasks.add_task(
+            service.extract_memories, prepared.conversation_id, prepared.user_id
         )
 
     return _streaming_response(service, prepared, request)
@@ -78,8 +85,9 @@ async def regenerate_message(
     user_id: int = Depends(get_current_user_id),
     provider: LLMProvider = Depends(llm_provider_dep),
     search: SearchService = Depends(get_search_service),
+    mcp_manager: MCPManager = Depends(get_mcp_manager),
 ) -> StreamingResponse:
-    service = ChatService(provider, search_service=search)
+    service = ChatService(provider, search_service=search, mcp_manager=mcp_manager)
     prepared = await service.prepare_regenerate(
         conversation_id=conversation_id, user_id=user_id
     )

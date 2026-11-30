@@ -337,24 +337,35 @@ def build_default_registry(
     settings: "Settings",
     *,
     search_service: "SearchService | None" = None,
+    mcp_manager: "Any | None" = None,
 ) -> ToolRegistry:
     """按配置装配默认工具集。
 
-    白名单里出现未注册的名称只告警并忽略：配置是部署问题，不该让服务起不来。
+    本地工具受 `TOOLS_ENABLED` 控制；MCP 工具由 `MCP_ENABLED` + per-server
+    allowlist 控制，单独加入白名单。白名单里出现未注册的名称只告警并忽略。
     """
-    # 延迟导入，避免 tools 包在 import 时反向依赖具体实现/搜索服务。
+    # 延迟导入，避免 tools 包在 import 时反向依赖具体实现/搜索服务/MCP。
     from app.tools.calculator import CalculatorTool
     from app.tools.document_search import DocumentSearchTool
+    from app.tools.mcp import build_mcp_tools
     from app.tools.web_search import WebSearchTool
 
+    mcp_tools = build_mcp_tools(settings, mcp_manager)
+    allowed = set(settings.tools_enabled_names) | {tool.name for tool in mcp_tools}
     registry = ToolRegistry(
-        allowed=settings.tools_enabled_names,
+        allowed=allowed,
         timeout_seconds=settings.tool_timeout_seconds,
         max_output_chars=settings.tool_max_output_chars,
     )
     registry.register(CalculatorTool())
     registry.register(DocumentSearchTool(settings))
     registry.register(WebSearchTool(settings, search_service))
+
+    for tool in mcp_tools:
+        try:
+            registry.register(tool)
+        except ValueError:
+            logger.warning("MCP 工具名与已注册工具冲突，已忽略: %s", tool.name)
 
     unknown = settings.tools_enabled_names - set(registry.names)
     if unknown:

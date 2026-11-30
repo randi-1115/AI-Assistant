@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { storeToRefs } from 'pinia'
-import { onMounted, watch } from 'vue'
+import { onMounted, ref, watch } from 'vue'
 
 import ChatInput from '../components/chat/ChatInput.vue'
 import ConversationSidebar from '../components/chat/ConversationSidebar.vue'
@@ -8,8 +8,13 @@ import MessageList from '../components/chat/MessageList.vue'
 import AppLayout from '../components/layout/AppLayout.vue'
 import { useChatStore } from '../stores/chat'
 import { useConversationsStore } from '../stores/conversations'
-import type { AgentMode, SearchMode } from '../types/chat'
+import type { ChatMode, SearchMode } from '../types/chat'
 import type { UploadedFile } from '../types/file'
+import {
+  DEFAULT_MODE,
+  parseWritingMode,
+  writingModeStorageKey,
+} from '../utils/writing-mode'
 
 const conversations = useConversationsStore()
 const chat = useChatStore()
@@ -17,16 +22,37 @@ const chat = useChatStore()
 const { currentId, capabilities } = storeToRefs(conversations)
 const { messages, loading, streaming, error } = storeToRefs(chat)
 
+const mode = ref<ChatMode>(readStoredMode(null))
+
+function readStoredMode(conversationId: number | null): ChatMode {
+  try {
+    return parseWritingMode(localStorage.getItem(writingModeStorageKey(conversationId)))
+  } catch {
+    // 隐私模式/禁用存储时回退普通对话。
+    return DEFAULT_MODE
+  }
+}
+
+function writeStoredMode(conversationId: number | null, value: ChatMode): void {
+  try {
+    localStorage.setItem(writingModeStorageKey(conversationId), value)
+  } catch {
+    // 存储失败不影响当前会话内使用。
+  }
+}
+
 onMounted(async () => {
   await Promise.all([conversations.load(), conversations.loadCapabilities()])
+  mode.value = readStoredMode(currentId.value)
   if (currentId.value !== null) {
     await chat.loadMessages(currentId.value)
   }
 })
 
-// 切换会话时加载对应历史。所有加载都经过 chat store 的加载令牌，
+// 切换会话时加载对应历史与写作模式。所有加载都经过 chat store 的加载令牌，
 // 因此这个 watcher 和「用户立刻开始发消息」不会互相覆盖。
 watch(currentId, async (conversationId) => {
+  mode.value = readStoredMode(conversationId)
   if (conversationId === null) {
     chat.clear()
     return
@@ -34,20 +60,34 @@ watch(currentId, async (conversationId) => {
   await chat.loadMessages(conversationId)
 })
 
+function handleModeChange(value: ChatMode): void {
+  mode.value = value
+  writeStoredMode(currentId.value, value)
+}
+
 async function handleSend(
   content: string,
   attachments: UploadedFile[],
   searchMode: SearchMode,
-  agentMode: AgentMode,
+  modeValue: ChatMode,
 ): Promise<void> {
   let conversationId = currentId.value
+  let createdNew = false
   // 还没有会话时直接开聊：自动建一个再发。
   if (conversationId === null) {
     const created = await conversations.create()
     if (!created) return
     conversationId = created.id
+    createdNew = true
   }
-  await chat.sendMessage(conversationId, content, attachments, searchMode, agentMode)
+  if (createdNew) {
+    // 先落到新会话的 key，再让 currentId watcher 读取，避免模式被重置。
+    writeStoredMode(conversationId, modeValue)
+    // 下一个新会话默认普通对话。
+    writeStoredMode(null, DEFAULT_MODE)
+    mode.value = modeValue
+  }
+  await chat.sendMessage(conversationId, content, attachments, searchMode, modeValue)
 }
 
 async function handleRegenerate(): Promise<void> {
@@ -75,9 +115,10 @@ async function handleRegenerate(): Promise<void> {
       :disabled="streaming"
       :streaming="streaming"
       :conversation-id="currentId"
+      :mode="mode"
       :web-search-available="capabilities?.web_search ?? true"
-      :agent-mode-available="capabilities?.agent_mode ?? false"
       @send="handleSend"
+      @mode-change="handleModeChange"
       @stop="chat.stop()"
     />
   </AppLayout>

@@ -1,8 +1,8 @@
 """系统能力查询。
 
 前端用它决定哪些入口该置灰。原则是**诚实**：没实现的功能就返回 false，
-不能报告一个「看起来能用」的能力。P0 只实现了文本聊天与流式，所以
-web_search / document_qa / memory 一律 false。
+不能报告一个「看起来能用」的能力。`memory` 表示功能已实现；用户是否开启
+由 `/api/v1/settings` 的 `memory_enabled` 决定。
 """
 
 from __future__ import annotations
@@ -26,11 +26,11 @@ async def capabilities(provider: LLMProvider = Depends(llm_provider_dep)) -> dic
         "streaming": provider.supports(Capability.STREAMING),
         "vision": provider.supports(Capability.VISION),
         "tool_calling": provider.supports(Capability.TOOL_CALLING),
-        # agent 模式需要有启用的工具；原生工具调用之外还有结构化兜底。
-        "agent_mode": bool(settings.tools_enabled_names)
-        and provider.supports(Capability.TEXT_CHAT),
+        # 工具是否可用由 TOOLS_ENABLED 决定；前端不再暴露工具模式开关。
         # 文件问答已实现；联网搜索取决于是否配置了真实 key。
         "web_search": search_available(settings),
         "document_qa": True,
-        "memory": False,
+        "memory": True,
+        # MCP 功能已实现；是否启用/有哪些 server 由 GET /mcp/servers 反映。
+        "mcp": True,
     }

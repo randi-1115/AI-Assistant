@@ -28,6 +28,7 @@ from app.db.seed import (
     fail_orphan_streaming_messages,
 )
 from app.db.session import dispose_engine
+from app.mcp.manager import get_mcp_manager
 
 logger = logging.getLogger(__name__)
 
@@ -94,9 +95,21 @@ async def lifespan(_: FastAPI):
     except Exception as exc:  # noqa: BLE001
         logger.warning("启动时数据准备失败，服务仍会启动：%s", exc)
 
-    yield
+    # MCP 失败同样不能阻塞应用；状态通过 /api/v1/mcp/servers 暴露。
+    mcp_manager = get_mcp_manager()
+    try:
+        await mcp_manager.start()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("启动 MCP 客户端失败，服务仍会启动：%s", exc)
 
-    await dispose_engine()
+    try:
+        yield
+    finally:
+        try:
+            await mcp_manager.stop()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("关闭 MCP 客户端失败：%s", exc)
+        await dispose_engine()
 
 
 def create_app() -> FastAPI:

@@ -13,7 +13,7 @@ import { computed, ref } from 'vue'
 import { isAbortError, regenerateChat, streamChat } from '../api/chat'
 import * as api from '../api/conversations'
 import type {
-  AgentMode,
+  ChatMode,
   SearchMode,
   SourcePayload,
   SSEHandlers,
@@ -53,6 +53,10 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   async function loadMessages(conversationId: number): Promise<void> {
+    // 新会话创建会触发 currentId 变化，从而在首次发送的同一时刻触发这里。
+    // 如果流式输出已经开始，历史加载不能清空/覆盖本地临时消息——否则
+    // 后续 token 会写进已被替换掉的对象，界面停在“正在生成…”直到刷新。
+    if (streaming.value) return
     const token = (loadToken += 1)
     messages.value = []
     error.value = null
@@ -200,9 +204,12 @@ export const useChatStore = defineStore('chat', () => {
     content: string,
     attachments: UploadedFile[] = [],
     searchMode: SearchMode = 'off',
-    agentMode: AgentMode = 'off',
+    mode: ChatMode = 'chat',
   ): Promise<void> {
     if (streaming.value) return
+    // 发送优先于任何在途的历史加载：立即退出“加载历史消息”状态，
+    // 避免被作废的 loadMessages 把 loading 永久留在 true。
+    loading.value = false
     const userMessage = pushMessage({
       conversation_id: conversationId,
       role: 'user',
@@ -210,7 +217,7 @@ export const useChatStore = defineStore('chat', () => {
       status: 'complete',
       metadata_json: {
         search_mode: searchMode,
-        agent_mode: agentMode,
+        mode,
         ...(attachments.length
           ? { attachments: attachments.map(attachmentSnapshot) }
           : {}),
@@ -231,8 +238,8 @@ export const useChatStore = defineStore('chat', () => {
           conversationId,
           {
             content,
+            mode,
             search_mode: searchMode,
-            agent_mode: agentMode,
             ...(attachmentIds.length ? { attachment_ids: attachmentIds } : {}),
           },
           handlers,

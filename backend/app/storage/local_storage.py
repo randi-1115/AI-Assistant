@@ -35,6 +35,7 @@ _WRITE_CHUNK_BYTES = 1024 * 1024
 
 
 def _normalize_extension(extension: str) -> str:
+    #规范化，校验文件扩展名
     ext = extension.strip().lower()
     if not ext.startswith("."):
         ext = f".{ext}"
@@ -59,6 +60,7 @@ class LocalStorage(StorageBackend):
         extension: str,
         max_bytes: int,
     ) -> StoredObject:
+        #异步包装层
         return await anyio.to_thread.run_sync(
             functools.partial(
                 self._save_sync,

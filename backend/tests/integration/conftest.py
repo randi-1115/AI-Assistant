@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -17,10 +18,12 @@ from app.core.config import get_settings
 from app.db.base import Base
 from app.db.session import SessionLocal, engine
 from app.main import app
+from app.mcp.manager import MCPManager, get_mcp_manager
 from app.models.attachment import Attachment
 from app.models.message import Message
 from app.repositories.conversation_repo import ConversationRepository
 from app.repositories.user_repo import UserRepository
+from tests.fixtures.mcp.helpers import make_mcp_settings, write_mcp_config
 
 pytestmark = pytest.mark.usefixtures("_prepare_schema")
 
@@ -43,8 +46,10 @@ async def _clean_tables() -> AsyncIterator[None]:
             "tool_runs",
             "document_chunks",
             "attachments",
+            "user_memories",
             "messages",
             "conversations",
+            "user_settings",
             "users",
         ):
             await session.execute(text(f"DELETE FROM {table}"))
@@ -57,6 +62,27 @@ async def client() -> AsyncIterator[AsyncClient]:
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as async_client:
         yield async_client
+
+
+@pytest.fixture
+async def mcp_manager(tmp_path: Path) -> AsyncIterator[MCPManager]:
+    config_path = write_mcp_config(tmp_path / "mcp.json")
+    settings = make_mcp_settings(config_path)
+    manager = MCPManager(settings)
+    await manager.start()
+    try:
+        yield manager
+    finally:
+        await manager.stop()
+
+
+@pytest.fixture
+async def mcp_override(mcp_manager: MCPManager) -> AsyncIterator[MCPManager]:
+    app.dependency_overrides[get_mcp_manager] = lambda: mcp_manager
+    try:
+        yield mcp_manager
+    finally:
+        app.dependency_overrides.pop(get_mcp_manager, None)
 
 
 # ---------- 测试辅助 ----------

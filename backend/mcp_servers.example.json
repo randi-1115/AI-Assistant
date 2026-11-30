@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "demo": {
+      "command": "${PYTHON}",
+      "args": ["${BACKEND_DIR}/scripts/mcp_demo_server.py"],
+      "cwd": "${BACKEND_DIR}",
+      "enabled": true,
+      "allowed_tools": ["echo", "add", "fail", "slow"],
+      "allowed_resources": ["demo://"],
+      "allowed_prompts": ["explain"],
+      "timeout_seconds": 15,
+      "description": "离线演示 MCP server"
+    }
+  }
+}

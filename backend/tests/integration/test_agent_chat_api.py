@@ -5,6 +5,7 @@ from __future__ import annotations
 from httpx import AsyncClient
 from sqlalchemy import text
 
+from app.core.config import get_settings
 from app.db.session import SessionLocal
 from tests.integration.conftest import create_conversation
 from tests.integration.test_chat_stream_api import names, parse_sse, payload
@@ -15,7 +16,7 @@ async def stream_agent(
 ) -> tuple[list[tuple[str, dict]], dict]:
     response = await client.post(
         f"/api/v1/conversations/{conversation_id}/messages/stream",
-        json={"content": content, "agent_mode": "auto"},
+        json={"content": content},
     )
     assert response.status_code == 200, response.text
     events = parse_sse(response.text)
@@ -123,7 +124,10 @@ async def test_failure_is_fed_back_and_multi_step_runs(
     assert len(await tool_runs(start["assistant_message_id"])) == 2
 
 
-async def test_agent_mode_off_keeps_p1_path(client: AsyncClient) -> None:
+async def test_tools_disabled_falls_back_to_p1(
+    client: AsyncClient, monkeypatch
+) -> None:
+    monkeypatch.setattr(get_settings(), "tools_enabled", "")
     conversation = await create_conversation(client)
     response = await client.post(
         f"/api/v1/conversations/{conversation['id']}/messages/stream",

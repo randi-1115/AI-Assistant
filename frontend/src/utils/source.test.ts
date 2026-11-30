@@ -187,6 +187,30 @@ describe('toolStatusesFromMetadata', () => {
     ])
   })
 
+  it('保留 MCP 命名空间工具与 provider', () => {
+    expect(
+      toolStatusesFromMetadata({
+        tool_statuses: [
+          {
+            tool: 'mcp__demo__echo',
+            status: 'done',
+            message: 'MCP/demo 执行完成',
+            provider: 'mcp:demo',
+            call_id: 'call_1',
+          },
+        ],
+      }),
+    ).toEqual([
+      {
+        tool: 'mcp__demo__echo',
+        status: 'done',
+        message: 'MCP/demo 执行完成',
+        provider: 'mcp:demo',
+        call_id: 'call_1',
+      },
+    ])
+  })
+
   it('丢弃未知状态和坏数据', () => {
     expect(
       toolStatusesFromMetadata({
