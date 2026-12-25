@@ -26,6 +26,14 @@ backend/data/*
 # MCP server config may contain local paths or secrets
 backend/mcp_servers.json
 
+# Local trial deployment artifacts (binaries, password, logs)
+deploy/bin/
+deploy/logs/
+deploy/run/
+deploy/data/
+deploy/ACCESS.txt
+deploy/Caddyfile
+
 # IDE / OS
 .vscode/
 .idea/
