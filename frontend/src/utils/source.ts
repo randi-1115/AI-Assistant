@@ -4,8 +4,18 @@
  * 坏数据静默丢弃，绝不让渲染层因为一个脏字段崩掉。
  */
 
-import type { SourcePayload, ToolStatus, ToolStatusPayload } from '../types/chat'
-import type { MessageAttachment, ParseStatus } from '../types/file'
+import type {
+  ImageStatusPayload,
+  SourcePayload,
+  ToolStatus,
+  ToolStatusPayload,
+} from '../types/chat'
+import type {
+  AttachmentKind,
+  MessageAttachment,
+  MessageImage,
+  ParseStatus,
+} from '../types/file'
 
 const PARSE_STATUSES: ReadonlySet<string> = new Set([
   'pending',
@@ -141,13 +151,59 @@ export function attachmentsFromMetadata(
     const name = asString(item.name)
     const parseStatus = asString(item.parse_status)
     if (id === null || !name || !parseStatus || !PARSE_STATUSES.has(parseStatus)) continue
+    const rawKind = asString(item.kind)
+    const kind: AttachmentKind =
+      rawKind === 'image' || rawKind === 'generated' ? rawKind : 'document'
     attachments.push({
       id,
       name,
+      kind,
+      mime_type: asString(item.mime_type),
       parse_status: parseStatus as ParseStatus,
       supported_for_qa: item.supported_for_qa === true,
       error_message: asString(item.error_message) ?? undefined,
     })
   }
   return attachments
+}
+
+/** 助手消息里的生成图。坏数据静默丢弃，且按 file_id 去重。 */
+export function imagesFromMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+): MessageImage[] {
+  const raw = metadata?.images
+  if (!Array.isArray(raw)) return []
+  const images: MessageImage[] = []
+  const seen = new Set<number>()
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const fileId = asNumber(item.file_id)
+    const mimeType = asString(item.mime_type)
+    if (fileId === null || fileId <= 0 || !mimeType?.startsWith('image/')) continue
+    if (seen.has(fileId)) continue
+    seen.add(fileId)
+    images.push({
+      file_id: fileId,
+      mime_type: mimeType,
+      width: asNumber(item.width),
+      height: asNumber(item.height),
+      revised_prompt: asString(item.revised_prompt),
+    })
+  }
+  return images
+}
+
+/** 图片生成的瞬态状态；只接受后端约定的 running。 */
+export function imageStatusFromMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+): ImageStatusPayload | null {
+  const raw = metadata?.image_status
+  if (!isRecord(raw)) return null
+  const status = asString(raw.status)
+  if (status !== 'running') return null
+  return {
+    status: 'running',
+    message: asString(raw.message),
+    count: asNumber(raw.count),
+  }
 }

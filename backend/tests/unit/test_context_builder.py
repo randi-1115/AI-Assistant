@@ -105,3 +105,45 @@ def test_everything_filtered_out_leaves_only_system_prompt():
         max_chars=8000,
     )
     assert roles(context) == ["system"]
+
+
+@dataclass
+class FakeMessageWithId(FakeMessage):
+    id: int = 0
+
+
+def test_image_only_message_is_kept_and_images_are_attached():
+    from app.ai.providers.base import ImageInput
+
+    image = ImageInput(data_url="data:image/png;base64,AAAA")
+    messages = [
+        FakeMessageWithId(role="user", content="", id=1),
+        FakeMessageWithId(role="assistant", content="图里是一只猫", id=2),
+        FakeMessageWithId(role="user", content="再说说背景", id=3),
+    ]
+    context = build_context(
+        messages,
+        system_prompt="SYS",
+        max_messages=20,
+        max_chars=8000,
+        images_by_message_id={1: (image,)},
+    )
+    assert [m.content for m in context[1:]] == ["", "图里是一只猫", "再说说背景"]
+    assert context[1].images == (image,)
+    assert context[2].images == ()
+    assert context[3].images == ()
+
+
+def test_empty_message_without_images_is_still_dropped():
+    messages = [
+        FakeMessageWithId(role="user", content="", id=1),
+        FakeMessageWithId(role="user", content="问题", id=2),
+    ]
+    context = build_context(
+        messages,
+        system_prompt="SYS",
+        max_messages=20,
+        max_chars=8000,
+        images_by_message_id={},
+    )
+    assert [m.content for m in context[1:]] == ["问题"]

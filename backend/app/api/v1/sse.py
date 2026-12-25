@@ -27,4 +27,8 @@ async def sse_stream(events: AsyncIterator[tuple[str, Mapping[str, Any]]]) -> As
     不需要额外做缓冲控制。
     """
     async for event, data in events:
+        if event == "keepalive":
+            # SSE 注释行：浏览器/代理看到有数据到达，前端解析器会忽略它。
+            yield ": keepalive\n\n"
+            continue
         yield format_sse(event, data)

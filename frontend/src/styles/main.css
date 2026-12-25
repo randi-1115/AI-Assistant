@@ -230,6 +230,14 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   margin-bottom: 6px; padding: 2px 8px; border-radius: 999px;
   background: var(--accent-soft); color: var(--accent); font-size: 12px;
 }
+.image-mode-entry:hover:not(:disabled) {
+  border-color: #8b5cf6; color: #7c3aed; background: #faf5ff;
+}
+.image-mode-chip {
+  border-color: #ddd0fb; background: #f5f0ff; color: #6d28d9;
+}
+.image-mode-chip .write-mode-exit:hover:not(:disabled) { background: rgba(109, 40, 217, .12); }
+.message-mode-image { background: #f5f0ff; color: #6d28d9; }
 
 /* 键盘可达性：按钮和联网开关保留可见焦点，输入框由 composer 的 focus-within 表达。 */
 .icon-button:focus-visible,
@@ -269,6 +277,44 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .attachment-status { color: var(--muted); }
 .chip-remove { border: 0; background: transparent; color: inherit; padding: 0 2px; line-height: 1; font-size: 14px; }
 .bubble-attachments { margin-top: 6px; margin-left: auto; justify-content: flex-end; }
+
+/* 图片附件缩略图：输入框 chip 与用户消息共用 */
+.attachment-image {
+  display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; border: 1px solid var(--line); border-radius: 10px;
+  overflow: hidden; background: #fff;
+}
+.attachment-thumb {
+  display: block; width: 56px; height: 56px; object-fit: cover;
+}
+.attachment-chip .attachment-thumb { width: 32px; height: 32px; border-radius: 6px; }
+.bubble-attachments .attachment-image { border-radius: 12px; }
+.bubble-attachments .attachment-thumb { width: 108px; height: 108px; }
+
+/* ---------- 生成图片画廊 ---------- */
+.image-gallery {
+  margin-top: 10px;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+.image-card {
+  margin: 0; border: 1px solid var(--line); border-radius: 14px;
+  overflow: hidden; background: #fff;
+}
+.image-card a { display: block; }
+.image-card img {
+  display: block; width: 100%; height: auto; max-height: 420px;
+  object-fit: contain; background: #f4f4f5;
+}
+.image-card-actions {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 10px; font-size: 12px; color: var(--muted);
+}
+.image-caption {
+  flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.image-card-actions .ghost-button { margin-left: auto; text-decoration: none; }
 
 /* ---------- 参考来源 ---------- */
 .source-list { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line); display: flex; flex-direction: column; gap: 6px; }
@@ -369,4 +415,6 @@ button:disabled { cursor: not-allowed; opacity: .5; }
   .settings-scroll { padding: 24px 16px 48px; }
   .settings-section { padding: 14px 16px; }
   .setting-row { flex-direction: column; gap: 12px; }
+  .image-gallery { grid-template-columns: 1fr; }
+  .bubble-attachments .attachment-thumb { width: 84px; height: 84px; }
 }

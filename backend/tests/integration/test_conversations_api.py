@@ -5,6 +5,7 @@ from __future__ import annotations
 from httpx import AsyncClient
 from sqlalchemy import text
 
+from app.core.config import get_settings
 from app.db.session import SessionLocal
 from tests.integration.conftest import (
     create_conversation,
@@ -38,7 +39,10 @@ async def test_capabilities_are_honest_about_unimplemented_features(client: Asyn
     assert body["web_search"] is False
     assert body["document_qa"] is True
     assert body["memory"] is True
-    assert body["vision"] is False
+    # 视觉/生图能力由当前配置决定，不能写死；未配置时必须为 false。
+    settings = get_settings()
+    assert body["vision"] is settings.vision_enabled
+    assert body["image_generation"] is settings.image_generation_enabled
 
 
 async def test_request_id_header_is_returned(client: AsyncClient):

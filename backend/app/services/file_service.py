@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings, get_settings
 from app.core.errors import (
+    CapabilityNotSupported,
     ConversationNotFound,
     FileNotFound,
     FileTooLarge,
@@ -27,6 +28,8 @@ from app.core.errors import (
 )
 from app.db.session import SessionLocal
 from app.models.attachment import (
+    KIND_DOCUMENT,
+    KIND_IMAGE,
     PARSE_FAILED,
     PARSE_PROCESSING,
     PARSE_READY,
@@ -34,9 +37,15 @@ from app.models.attachment import (
 )
 from app.models.document_chunk import DocumentChunk
 from app.rag.chunker import Chunk, chunk_document
+from app.rag.images import (
+    InvalidImageError,
+    is_supported_image_extension,
+    sniff_image,
+)
 from app.rag.parser_base import InvalidFilenameError, ParseError, UnsupportedFormatError
 from app.rag.parsers import (
     ensure_supported_extension,
+    is_image_extension,
     parse_document,
     sanitize_filename,
     sniff_file,
@@ -61,6 +70,8 @@ def attachment_snapshot(attachment: Attachment) -> dict[str, Any]:
     snapshot: dict[str, Any] = {
         "id": attachment.id,
         "name": attachment.original_name,
+        "kind": attachment.kind,
+        "mime_type": attachment.mime_type,
         "parse_status": attachment.parse_status,
         "supported_for_qa": attachment.supported_for_qa,
     }
@@ -95,11 +106,27 @@ class FileService:
     ) -> Attachment:
         try:
             original_name, extension = sanitize_filename(upload.filename)
-            ensure_supported_extension(extension)
         except InvalidFilenameError as exc:
             raise InvalidFileName(str(exc)) from exc
-        except UnsupportedFormatError as exc:
-            raise UnsupportedFileType(str(exc)) from exc
+
+        image_upload = is_supported_image_extension(extension)
+        if is_image_extension(extension) and not image_upload:
+            raise UnsupportedFileType(
+                f"不支持的图片格式：{extension}（仅支持 PNG、JPEG、WebP、GIF）"
+            )
+        if image_upload:
+            if not (
+                self.settings.vision_enabled or self.settings.image_generation_enabled
+            ):
+                raise CapabilityNotSupported(
+                    "当前未启用图片理解或图片生成；请先配置 LLM_VISION_MODEL "
+                    "或 IMAGE_PROVIDER/IMAGE_MODEL/IMAGE_API_KEY"
+                )
+        else:
+            try:
+                ensure_supported_extension(extension)
+            except UnsupportedFormatError as exc:
+                raise UnsupportedFileType(str(exc)) from exc
 
         if conversation_id is not None:
             conversation = await ConversationRepository(self.session).get_owned(
@@ -108,7 +135,12 @@ class FileService:
             if conversation is None:
                 raise ConversationNotFound()
 
-        max_bytes = self.settings.max_upload_mb * 1024 * 1024
+        size_mb = (
+            self.settings.image_max_upload_mb
+            if image_upload
+            else self.settings.max_upload_mb
+        )
+        max_bytes = size_mb * 1024 * 1024
         if upload.size is not None and upload.size > max_bytes:
             raise FileTooLarge()
 
@@ -128,7 +160,20 @@ class FileService:
 
         path = self.storage.path_for(stored.storage_key)
         try:
-            mime_type = sniff_file(path, extension)
+            if image_upload:
+                mime_type = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        sniff_image,
+                        path,
+                        extension,
+                        max_pixels=self.settings.vision_max_image_pixels,
+                    )
+                )
+            else:
+                mime_type = sniff_file(path, extension)
+        except InvalidImageError as exc:
+            await self._delete_quietly(stored.storage_key)
+            raise InvalidFileContent(str(exc)) from exc
         except UnsupportedFormatError as exc:
             await self._delete_quietly(stored.storage_key)
             raise InvalidFileContent(str(exc)) from exc
@@ -146,14 +191,17 @@ class FileService:
                 size_bytes=stored.size_bytes,
                 mime_type=mime_type,
                 sha256=stored.sha256,
-                parse_status=PARSE_PROCESSING,
+                kind=KIND_IMAGE if image_upload else KIND_DOCUMENT,
+                # 图片上传时已经校验完，直接可用；文档还要解析切块。
+                parse_status=PARSE_READY if image_upload else PARSE_PROCESSING,
             )
             await self.session.commit()
         except Exception:
             await self._delete_quietly(stored.storage_key)
             raise
 
-        await self._parse_and_store(attachment, path, extension)
+        if not image_upload:
+            await self._parse_and_store(attachment, path, extension)
         await self.session.refresh(attachment)
         return attachment
 
@@ -230,6 +278,16 @@ class FileService:
         if attachment is None:
             raise FileNotFound()
         return attachment
+
+    async def open_content(self, file_id: int, user_id: int) -> tuple[Attachment, Any]:
+        """返回可内联展示的图片（上传图 / 生成图）及其物理路径。"""
+        attachment = await self.get(file_id, user_id)
+        if not attachment.is_image:
+            raise UnsupportedFileType("该文件不是图片，不支持内联预览")
+        path = self.storage.path_for(attachment.storage_key)
+        if not await self.storage.exists(attachment.storage_key):
+            raise FileNotFound()
+        return attachment, path
 
     async def delete(self, file_id: int, user_id: int) -> None:
         attachment = await self.repo.get_owned(file_id, user_id)

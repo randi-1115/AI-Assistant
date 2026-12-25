@@ -1,13 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
 
+import { fileContentUrl } from '../../api/files'
 import type { ChatMode, SearchMode } from '../../types/chat'
-import { parseStatusLabel, type UploadedFile } from '../../types/file'
 import {
-  DEFAULT_PLACEHOLDER,
-  WRITING_PLACEHOLDER,
+  isImageAttachment,
+  parseStatusLabel,
+  type UploadedFile,
+} from '../../types/file'
+import {
+  IMAGE_MODE_LABEL,
+  WRITING_MODE_LABEL,
+  isImageMode,
   isWritingMode,
-} from '../../utils/writing-mode'
+  modePlaceholder,
+} from '../../utils/chat-mode'
 import FileUploader from './FileUploader.vue'
 
 const props = defineProps<{
@@ -18,6 +25,10 @@ const props = defineProps<{
   mode: ChatMode
   /** 后端是否配置了联网搜索；false 时开关置灰。 */
   webSearchAvailable?: boolean
+  /** 后端是否启用了视觉理解；false 时普通模式不能传图。 */
+  visionAvailable?: boolean
+  /** 后端是否启用了图片生成；false 时隐藏「图片生成」入口。 */
+  imageGenerationAvailable?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -40,9 +51,29 @@ const uploadError = ref<string | null>(null)
 const webSearch = ref(false)
 
 const isWriting = computed(() => isWritingMode(props.mode))
+const isImage = computed(() => isImageMode(props.mode))
 const placeholder = computed(() => {
-  if (props.disabled) return '正在生成回答…'
-  return isWriting.value ? WRITING_PLACEHOLDER : DEFAULT_PLACEHOLDER
+  if (props.disabled) {
+    return isImage.value ? '正在生成图片…' : '正在生成回答…'
+  }
+  return modePlaceholder(props.mode)
+})
+// 图片模式只收图片；普通/写作模式在视觉不可用时只收文档。
+const uploaderKind = computed<'documents' | 'images' | 'all'>(() => {
+  if (isImage.value) return 'images'
+  return props.visionAvailable === false ? 'documents' : 'all'
+})
+const imageAttachments = computed(() => attachments.value.filter(isImageAttachment))
+const canSubmit = computed(() => {
+  if (props.disabled) return false
+  if (isImage.value) {
+    // 生图必须有提示词；参考图只是补充。
+    return text.value.trim().length > 0
+  }
+  return (
+    text.value.trim().length > 0 ||
+    (imageAttachments.value.length > 0 && props.visionAvailable !== false)
+  )
 })
 
 function addAttachment(file: UploadedFile): void {
@@ -68,7 +99,9 @@ function resizeTextarea(): void {
 
 function submit(): void {
   const content = text.value.trim()
-  if (!content || props.disabled) return
+  // 普通聊天允许「只发图片」；图片生成模式必须有提示词。
+  if (!canSubmit.value) return
+  if (!content && !imageAttachments.value.length) return
   const pending = [...attachments.value]
   const searchMode: SearchMode =
     props.webSearchAvailable === false ? 'off' : webSearch.value ? 'auto' : 'off'
@@ -81,6 +114,10 @@ function submit(): void {
 }
 
 function setMode(value: ChatMode): void {
+  // 生图模式只接受参考图；切进去时丢掉已选的文档。
+  if (value === 'image') {
+    attachments.value = attachments.value.filter(isImageAttachment)
+  }
   emit('mode-change', value)
   void nextTick(() => textarea.value?.focus())
 }
@@ -107,11 +144,22 @@ defineExpose({ focus })
           v-for="file in attachments"
           :key="file.file_id"
           class="attachment-chip"
-          :class="`status-${file.parse_status}`"
+          :class="[
+            `status-${file.parse_status}`,
+            { 'attachment-image': isImageAttachment(file) },
+          ]"
           :title="file.error_message ?? file.original_name"
         >
+          <img
+            v-if="isImageAttachment(file)"
+            class="attachment-thumb"
+            :src="fileContentUrl(file.file_id)"
+            :alt="file.original_name"
+          />
           <span class="attachment-name">{{ file.original_name }}</span>
-          <span class="attachment-status">{{ parseStatusLabel(file.parse_status) }}</span>
+          <span v-if="!isImageAttachment(file)" class="attachment-status">
+            {{ parseStatusLabel(file.parse_status) }}
+          </span>
           <button
             type="button"
             class="chip-remove"
@@ -144,6 +192,7 @@ defineExpose({ focus })
         <FileUploader
           :disabled="disabled || streaming"
           :conversation-id="conversationId"
+          :kind="uploaderKind"
           @uploaded="addAttachment"
           @error="handleUploadError"
         />
@@ -167,9 +216,32 @@ defineExpose({ focus })
             <path d="M12 20h9" />
             <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
           </svg>
-          <span>帮我写作</span>
+          <span>{{ WRITING_MODE_LABEL }}</span>
         </button>
-        <span v-else class="write-mode-chip">
+        <button
+          v-if="!isImage && imageGenerationAvailable"
+          class="write-mode-entry image-mode-entry"
+          type="button"
+          title="进入图片生成模式"
+          :disabled="disabled || streaming"
+          @click="setMode('image')"
+        >
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="3" y="5" width="18" height="14" rx="2" />
+            <circle cx="8.5" cy="10" r="1.5" />
+            <path d="M21 15l-5-5L5 21" />
+          </svg>
+          <span>{{ IMAGE_MODE_LABEL }}</span>
+        </button>
+        <span v-if="isWriting" class="write-mode-chip">
           <svg
             viewBox="0 0 24 24"
             fill="none"
@@ -182,7 +254,7 @@ defineExpose({ focus })
             <path d="M12 20h9" />
             <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z" />
           </svg>
-          <span>帮我写作</span>
+          <span>{{ WRITING_MODE_LABEL }}</span>
           <button
             class="write-mode-exit"
             type="button"
@@ -194,7 +266,34 @@ defineExpose({ focus })
             ×
           </button>
         </span>
+        <span v-if="isImage" class="write-mode-chip image-mode-chip">
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.8"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="3" y="5" width="18" height="14" rx="2" />
+            <circle cx="8.5" cy="10" r="1.5" />
+            <path d="M21 15l-5-5L5 21" />
+          </svg>
+          <span>{{ IMAGE_MODE_LABEL }}</span>
+          <button
+            class="write-mode-exit"
+            type="button"
+            aria-label="退出图片生成模式"
+            title="退出图片生成模式"
+            :disabled="disabled || streaming"
+            @click="setMode('chat')"
+          >
+            ×
+          </button>
+        </span>
         <label
+          v-if="!isImage"
           class="search-toggle"
           :class="{ active: webSearch }"
           :title="
@@ -243,7 +342,7 @@ defineExpose({ focus })
         type="submit"
         title="发送"
         aria-label="发送"
-        :disabled="disabled || !text.trim()"
+        :disabled="!canSubmit"
       >
         <svg
           viewBox="0 0 24 24"

@@ -10,14 +10,14 @@ P1 若引入真 tokenizer，替换点就在这个文件。
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Protocol
 
-from app.ai.providers.base import ChatMessage, ROLE_SYSTEM, ROLE_USER
+from app.ai.providers.base import ChatMessage, ImageInput, ROLE_SYSTEM, ROLE_USER
 
 
 class HistoryMessage(Protocol):
-    """历史消息只需要这三个属性，因此 ORM 对象和测试用的假对象都能传进来。"""
+    """历史消息只需要这几个属性，因此 ORM 对象和测试用的假对象都能传进来。"""
 
     role: str
     content: str
@@ -30,6 +30,7 @@ def build_context(
     system_prompt: str,
     max_messages: int,
     max_chars: int,
+    images_by_message_id: Mapping[int, tuple[ImageInput, ...]] | None = None,
 ) -> list[ChatMessage]:
     """返回 [system] + 裁剪后的历史，始终按时间升序。
 
@@ -43,7 +44,21 @@ def build_context(
          继续从头丢，直到首条是 user（或全空）。
     """
 
-    usable = [message for message in history if (message.content or "").strip()]
+    def images_of(message: HistoryMessage) -> tuple[ImageInput, ...]:
+        if not images_by_message_id:
+            return ()
+        # ORM 消息有 id；测试假对象可能没有，按无图处理即可。
+        message_id = getattr(message, "id", None)
+        if message_id is None:
+            return ()
+        return images_by_message_id.get(int(message_id), ())
+
+    # 只发图片、不打字的消息也要保留；否则模型看不到用户的图片。
+    usable = [
+        message
+        for message in history
+        if (message.content or "").strip() or images_of(message)
+    ]
 
     if max_messages > 0:
         usable = usable[-max_messages:]
@@ -63,5 +78,7 @@ def build_context(
         selected.pop(0)
 
     context = [ChatMessage(role=ROLE_SYSTEM, content=system_prompt)]
-    context.extend(ChatMessage(role=m.role, content=m.content) for m in selected)
+    context.extend(
+        ChatMessage(role=m.role, content=m.content, images=images_of(m)) for m in selected
+    )
     return context

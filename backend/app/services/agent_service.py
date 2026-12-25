@@ -83,6 +83,11 @@ class TurnState:
     sources: list[dict[str, Any]] = field(default_factory=list)
     tool_statuses: list[dict[str, Any]] = field(default_factory=list)
     citation_report: dict[str, Any] | None = None
+    # P4 图片生成：本轮产出的图片描述（写进 assistant metadata 与 SSE）。
+    images: list[dict[str, Any]] = field(default_factory=list)
+    # 实际用于本轮的模型；图片请求可能与文本模型不同。
+    model_provider: str | None = None
+    model_name: str | None = None
     limit_reached: bool = False
     steps: int = 0
     tool_calls: int = 0

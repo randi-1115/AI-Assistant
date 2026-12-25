@@ -27,6 +27,11 @@ export async function uploadFile(
   return (await response.json()) as UploadedFile
 }
 
+/** 图片内联地址：消息缩略图、生成结果画廊都用它；需要登录态时由浏览器带上 cookie。 */
+export function fileContentUrl(fileId: number): string {
+  return apiUrl(`/files/${fileId}/content`)
+}
+
 export function getFile(fileId: number): Promise<FileMeta> {
   return request<FileMeta>(`/files/${fileId}`)
 }

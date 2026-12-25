@@ -7,6 +7,7 @@ export interface Capabilities {
   tool_calling: boolean
   web_search: boolean
   document_qa: boolean
+  image_generation: boolean
   memory: boolean
   mcp: boolean
 }

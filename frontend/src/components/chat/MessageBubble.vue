@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 
-import { parseStatusLabel } from '../../types/file'
+import { fileContentUrl } from '../../api/files'
+import { isImageAttachment, parseStatusLabel } from '../../types/file'
 import type { Message, MessageStatus } from '../../types/message'
+import { chatModeFromMetadata, modeLabel } from '../../utils/chat-mode'
 import { renderMarkdown } from '../../utils/markdown'
 import {
   attachmentsFromMetadata,
+  imageStatusFromMetadata,
+  imagesFromMetadata,
   sourcesFromMetadata,
   toolStatusesFromMetadata,
 } from '../../utils/source'
-import { writingModeFromMetadata } from '../../utils/writing-mode'
+import ImageGallery from './ImageGallery.vue'
 import SourceList from './SourceList.vue'
 import ToolStatus from './ToolStatus.vue'
 
@@ -22,11 +26,10 @@ const isUser = computed(() => props.message.role === 'user')
 const attachments = computed(() => attachmentsFromMetadata(props.message.metadata_json))
 const sources = computed(() => sourcesFromMetadata(props.message.metadata_json))
 const toolStatuses = computed(() => toolStatusesFromMetadata(props.message.metadata_json))
-const isWritingMessage = computed(
-  () =>
-    isUser.value &&
-    writingModeFromMetadata(props.message.metadata_json) === 'write',
-)
+const images = computed(() => imagesFromMetadata(props.message.metadata_json))
+const imageStatus = computed(() => imageStatusFromMetadata(props.message.metadata_json))
+const messageMode = computed(() => chatModeFromMetadata(props.message.metadata_json))
+const modeBadge = computed(() => (isUser.value ? modeLabel(messageMode.value) : ''))
 
 // 用户消息按纯文本显示（用户写什么就是什么），只有助手回答走 Markdown。
 const renderedHtml = computed(() =>
@@ -40,7 +43,12 @@ const STATUS_LABELS: Record<MessageStatus, string> = {
   failed: '生成失败',
 }
 
-const statusLabel = computed(() => STATUS_LABELS[props.message.status] ?? '')
+const statusLabel = computed(() => {
+  if (imageStatus.value) {
+    return imageStatus.value.message ?? '正在生成图片…'
+  }
+  return STATUS_LABELS[props.message.status] ?? ''
+})
 
 async function copyContent(): Promise<void> {
   try {
@@ -79,8 +87,16 @@ async function handleContentClick(event: MouseEvent): Promise<void> {
   <article class="bubble" :class="[isUser ? 'bubble-user' : 'bubble-assistant', `status-${message.status}`]">
     <div class="bubble-role">{{ isUser ? '我' : 'AI 助手' }}</div>
 
-    <div v-if="isWritingMessage" class="message-mode">帮我写作</div>
-    <div v-if="isUser" class="bubble-content bubble-plain">{{ message.content }}</div>
+    <div
+      v-if="modeBadge"
+      class="message-mode"
+      :class="{ 'message-mode-image': messageMode === 'image' }"
+    >
+      {{ modeBadge }}
+    </div>
+    <div v-if="isUser && message.content" class="bubble-content bubble-plain">
+      {{ message.content }}
+    </div>
     <!-- eslint-disable-next-line vue/no-v-html -- 内容经过 markdown-it（html:false）渲染，不透传原始 HTML -->
     <div
       v-else
@@ -90,17 +106,37 @@ async function handleContentClick(event: MouseEvent): Promise<void> {
     />
 
     <div v-if="isUser && attachments.length" class="attachment-chips bubble-attachments">
-      <span
-        v-for="attachment in attachments"
-        :key="attachment.id"
-        class="attachment-chip"
-        :class="`status-${attachment.parse_status}`"
-        :title="attachment.error_message ?? attachment.name"
-      >
-        <span class="attachment-name">{{ attachment.name }}</span>
-        <span class="attachment-status">{{ parseStatusLabel(attachment.parse_status) }}</span>
-      </span>
+      <template v-for="attachment in attachments" :key="attachment.id">
+        <a
+          v-if="isImageAttachment(attachment)"
+          class="attachment-image"
+          :href="fileContentUrl(attachment.id)"
+          target="_blank"
+          rel="noopener noreferrer"
+          :title="attachment.name"
+        >
+          <img
+            class="attachment-thumb"
+            :src="fileContentUrl(attachment.id)"
+            :alt="attachment.name"
+            loading="lazy"
+          />
+        </a>
+        <span
+          v-else
+          class="attachment-chip"
+          :class="`status-${attachment.parse_status}`"
+          :title="attachment.error_message ?? attachment.name"
+        >
+          <span class="attachment-name">{{ attachment.name }}</span>
+          <span class="attachment-status">
+            {{ parseStatusLabel(attachment.parse_status) }}
+          </span>
+        </span>
+      </template>
     </div>
+
+    <ImageGallery v-if="!isUser && images.length" :images="images" />
 
     <ToolStatus v-if="!isUser" :statuses="toolStatuses" />
     <SourceList v-if="!isUser" :sources="sources" />

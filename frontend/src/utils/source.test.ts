@@ -247,8 +247,37 @@ describe('attachmentsFromMetadata', () => {
       {
         id: 7,
         name: '需求.txt',
+        kind: 'document',
+        mime_type: null,
         parse_status: 'ready',
         supported_for_qa: true,
+        error_message: undefined,
+      },
+    ])
+  })
+
+  it('解析图片附件并保留 kind/mime', () => {
+    expect(
+      attachmentsFromMetadata({
+        attachments: [
+          {
+            id: 9,
+            name: 'photo.png',
+            kind: 'image',
+            mime_type: 'image/png',
+            parse_status: 'ready',
+            supported_for_qa: false,
+          },
+        ],
+      }),
+    ).toEqual([
+      {
+        id: 9,
+        name: 'photo.png',
+        kind: 'image',
+        mime_type: 'image/png',
+        parse_status: 'ready',
+        supported_for_qa: false,
         error_message: undefined,
       },
     ])

@@ -59,7 +59,7 @@ P3 简化版没有自定义指令列；设置页只有记忆开关与“清空�
 - `status VARCHAR(20) NOT NULL DEFAULT 'complete'`：如 `streaming`、`complete`、`interrupted`、`failed`
 - `model_provider VARCHAR(100) NULL`
 - `model_name VARCHAR(150) NULL`
-- `metadata_json JSON NULL`：来源、附件、finish reason 等非核心结构化元数据
+- `metadata_json JSON NULL`：来源、附件快照（含 `kind`/`mime_type`）、finish reason、生成图 `images`、记忆 id 等非核心结构化元数据
 - `created_at DATETIME(3) NOT NULL`
 - 索引：`(conversation_id, id)`
 
@@ -74,12 +74,14 @@ P3 简化版没有自定义指令列；设置页只有记忆开关与“清空�
 - `extension VARCHAR(20) NOT NULL`
 - `size_bytes BIGINT UNSIGNED NOT NULL`
 - `sha256 CHAR(64) NULL`
-- `parse_status VARCHAR(20) NOT NULL DEFAULT 'pending'`：`pending`、`processing`、`ready`、`failed`、`unsupported`
+- `kind VARCHAR(16) NOT NULL DEFAULT 'document'`：`document`（文档，参与文本 RAG）、`image`（用户上传图片，视觉理解/参考图）、`generated`（图片生成结果）
+- `parse_status VARCHAR(20) NOT NULL DEFAULT 'pending'`：`pending`、`processing`、`ready`、`failed`、`unsupported`。图片上传后直接 `ready`（已用 Pillow 校验），但 `supported_for_qa` 只在 `kind=document AND parse_status=ready` 时为真。
 - `error_message TEXT NULL`
 - `created_at DATETIME(3) NOT NULL`
-- 索引：`(user_id, created_at)`、`(conversation_id)`
+- 索引：`(user_id, created_at)`、`(conversation_id)`、`(user_id, kind, created_at)`
 - 外键行为：`user_id` 随用户删除级联；`conversation_id` 随会话删除级联（磁盘文件由应用层同步清理）。上传时还没有会话的附件在首次作为聊天附件使用时归属到当前会话。
-- 阶段 2 只在当前用户显式附带 `attachment_ids` 的文件范围内检索；不做跨会话复用。
+- 阶段 2 只在当前用户显式附带 `attachment_ids` 的文件范围内检索；不做跨会话复用。图片与生成图没有分块，永远不进入 `document_chunks` / 文本检索。
+- 生成图（`kind=generated`）复用同一张表：`conversation_id` 指向会话，`original_name` 形如 `生成图片-<时间>-<n>.png`；每日配额按 `(user_id, kind='generated', created_at)` 统计。
 
 ### `document_chunks` — 文档分块
 

@@ -3,6 +3,7 @@
 export type ChatMode =
   | 'chat'
   | 'write'
+  | 'image'
   | 'polish'
   | 'summarize'
   | 'translate'
@@ -30,6 +31,8 @@ export type SSEEventName =
   | 'token'
   | 'source'
   | 'tool_status'
+  | 'image_status'
+  | 'image'
   | 'message_end'
   | 'error'
 
@@ -100,12 +103,31 @@ export interface ToolStatusPayload {
   error_code?: string | null
 }
 
+/** 图片生成进度。running 是瞬态，终态由 image / message_end / error 表达。 */
+export interface ImageStatusPayload {
+  status: 'running' | 'done'
+  message?: string | null
+  count?: number | null
+}
+
+/** 一张生成完成的图片。前端用 /files/{file_id}/content 展示与下载。 */
+export interface GeneratedImagePayload {
+  file_id: number
+  mime_type: string
+  width?: number | null
+  height?: number | null
+  revised_prompt?: string | null
+  index?: number
+}
+
 /** 流式回调。source/tool_status 由 P1 检索与 P2 工具执行产生。 */
 export interface SSEHandlers {
   onMessageStart?: (payload: MessageStartPayload) => void
   onToken?: (payload: TokenPayload) => void
   onSource?: (payload: SourcePayload) => void
   onToolStatus?: (payload: ToolStatusPayload) => void
+  onImageStatus?: (payload: ImageStatusPayload) => void
+  onImage?: (payload: GeneratedImagePayload) => void
   onMessageEnd?: (payload: MessageEndPayload) => void
   onError?: (payload: SSEErrorPayload) => void
 }

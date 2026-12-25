@@ -13,6 +13,8 @@ from fastapi.responses import StreamingResponse
 
 from app.ai.providers.base import LLMProvider
 from app.ai.providers.registry import llm_provider_dep
+from app.images.base import ImageGenerationProvider
+from app.images.registry import image_provider_dep
 from app.api.deps import get_current_user_id
 from app.api.v1.sse import sse_stream
 from app.mcp.manager import MCPManager, get_mcp_manager
@@ -48,10 +50,16 @@ async def stream_message(
     background_tasks: BackgroundTasks,
     user_id: int = Depends(get_current_user_id),
     provider: LLMProvider = Depends(llm_provider_dep),
+    image_provider: ImageGenerationProvider | None = Depends(image_provider_dep),
     search: SearchService = Depends(get_search_service),
     mcp_manager: MCPManager = Depends(get_mcp_manager),
 ) -> StreamingResponse:
-    service = ChatService(provider, search_service=search, mcp_manager=mcp_manager)
+    service = ChatService(
+        provider,
+        search_service=search,
+        mcp_manager=mcp_manager,
+        image_provider=image_provider,
+    )
     prepared = await service.prepare_send(
         conversation_id=conversation_id,
         user_id=user_id,
@@ -84,10 +92,16 @@ async def regenerate_message(
     request: Request,
     user_id: int = Depends(get_current_user_id),
     provider: LLMProvider = Depends(llm_provider_dep),
+    image_provider: ImageGenerationProvider | None = Depends(image_provider_dep),
     search: SearchService = Depends(get_search_service),
     mcp_manager: MCPManager = Depends(get_mcp_manager),
 ) -> StreamingResponse:
-    service = ChatService(provider, search_service=search, mcp_manager=mcp_manager)
+    service = ChatService(
+        provider,
+        search_service=search,
+        mcp_manager=mcp_manager,
+        image_provider=image_provider,
+    )
     prepared = await service.prepare_regenerate(
         conversation_id=conversation_id, user_id=user_id
     )

@@ -17,6 +17,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 
 SUPPORTED_LLM_PROVIDERS = ("mock", "deepseek")
+SUPPORTED_IMAGE_PROVIDERS = ("none", "volcengine", "mock")
+SUPPORTED_VISION_DETAILS = ("auto", "low", "high")
 # 联网搜索只接两家：Tavily 为主，SerpApi 可选作为备源。
 SUPPORTED_SEARCH_PROVIDERS = ("none", "tavily", "serpapi")
 # 工具名只允许小写字母/数字/下划线，避免空格、路径和注入字符进入白名单。
@@ -51,10 +53,46 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://api.deepseek.com"
     llm_api_key: SecretStr = SecretStr("")
     llm_model: str = ""
+    # 视觉模型。留空表示不支持图片输入；base_url / api_key 留空时回落到上面的主 LLM 配置，
+    # 因此换成别的 OpenAI 兼容视觉供应商只需要改环境变量。
     llm_vision_model: str = ""
+    llm_vision_base_url: str = ""
+    llm_vision_api_key: SecretStr = SecretStr("")
+    llm_vision_image_detail: str = "auto"
     llm_timeout_seconds: float = 60.0
     llm_max_output_tokens: int = 2048
     llm_temperature: float = 0.7
+
+    # --- P4 图片理解预算 ---
+    # 单次请求最多送几张图，以及回溯多少轮用户消息里的图片（控制多轮成本）。
+    vision_max_images_per_request: int = 4
+    vision_history_turns: int = 2
+    # 送模型前做缩放/重新编码，降低 token 与带宽。
+    vision_max_image_edge: int = 1568
+    vision_max_image_bytes: int = 4_000_000
+    vision_max_image_pixels: int = 40_000_000
+    vision_jpeg_quality: int = 85
+
+    # --- P4 图片生成（火山方舟 Seedream）---
+    # none 表示关闭；volcengine 走 /images/generations。
+    image_provider: str = "none"
+    image_base_url: str = "https://ark.cn-beijing.volces.com/api/v3"
+    image_api_key: SecretStr = SecretStr("")
+    image_model: str = ""
+    image_size: str = "2K"
+    # b64_json 直接拿字节（推荐）；若供应商只接受 URL，改成 url。
+    image_response_format: str = "b64_json"
+    image_watermark: bool = False
+    image_timeout_seconds: float = 120.0
+    # 每个用户每天最多生成多少张，防止误用免费额度。
+    image_daily_limit: int = 20
+    image_max_reference_images: int = 4
+    image_max_upload_mb: int = 10
+    image_prompt_max_chars: int = 2000
+    # 生成结果单张字节上限；以及 URL 模式下允许服务端下载的域名（逗号分隔，
+    # 后缀匹配，防 SSRF）。b64_json 模式不需要下载白名单。
+    image_max_generated_bytes: int = 15_000_000
+    image_download_hosts: str = "volces.com,byteimg.com,byteplus.com"
 
     # --- 上下文窗口 ---
     # 只发送最近若干条消息，并按字符预算裁剪，避免无限传送历史对话。
@@ -205,6 +243,88 @@ class Settings(BaseSettings):
                     "（可先请求 GET {LLM_BASE_URL}/models 确认可用模型名）"
                 )
         return self
+
+    @model_validator(mode="after")  # 检查图片理解/生成的配置是否合法
+    def _check_multimodal_config(self) -> "Settings":
+        if self.llm_vision_image_detail not in SUPPORTED_VISION_DETAILS:
+            raise ValueError(
+                f"LLM_VISION_IMAGE_DETAIL 取值非法：{self.llm_vision_image_detail!r}，"
+                f"只支持 {SUPPORTED_VISION_DETAILS}"
+            )
+        if self.image_provider not in SUPPORTED_IMAGE_PROVIDERS:
+            raise ValueError(
+                f"IMAGE_PROVIDER 取值非法：{self.image_provider!r}，"
+                f"只支持 {SUPPORTED_IMAGE_PROVIDERS}"
+            )
+        if self.image_response_format not in ("b64_json", "url"):
+            raise ValueError("IMAGE_RESPONSE_FORMAT 只能是 b64_json 或 url")
+        if self.image_provider == "volcengine":
+            if not self.image_api_key.get_secret_value():
+                raise ValueError("IMAGE_PROVIDER=volcengine 时必须配置 IMAGE_API_KEY")
+            if not self.image_model:
+                raise ValueError(
+                    "IMAGE_PROVIDER=volcengine 时必须配置 IMAGE_MODEL"
+                    "（到火山方舟控制台确认 Seedream 模型 ID 后填入）"
+                )
+        elif self.image_provider == "mock" and not self.image_model:
+            # mock 不联网，给一个默认模型名，便于本地演示与测试。
+            self.image_model = "mock-seedream"
+        if not 1 <= self.vision_max_images_per_request <= 10:
+            raise ValueError("VISION_MAX_IMAGES_PER_REQUEST 必须在 [1, 10] 内")
+        if not 0 <= self.vision_history_turns <= 10:
+            raise ValueError("VISION_HISTORY_TURNS 必须在 [0, 10] 内")
+        if not 256 <= self.vision_max_image_edge <= 8192:
+            raise ValueError("VISION_MAX_IMAGE_EDGE 必须在 [256, 8192] 内")
+        if not 100_000 <= self.vision_max_image_bytes <= 32 * 1024 * 1024:
+            raise ValueError("VISION_MAX_IMAGE_BYTES 必须在 [100000, 33554432] 内")
+        if not 1_000_000 <= self.vision_max_image_pixels <= 200_000_000:
+            raise ValueError("VISION_MAX_IMAGE_PIXELS 必须在 [1000000, 200000000] 内")
+        if not 1 <= self.vision_jpeg_quality <= 95:
+            raise ValueError("VISION_JPEG_QUALITY 必须在 [1, 95] 内")
+        if not 1 <= self.image_daily_limit <= 1000:
+            raise ValueError("IMAGE_DAILY_LIMIT 必须在 [1, 1000] 内")
+        if not 1 <= self.image_max_reference_images <= 8:
+            raise ValueError("IMAGE_MAX_REFERENCE_IMAGES 必须在 [1, 8] 内")
+        if not 1 <= self.image_max_upload_mb <= 50:
+            raise ValueError("IMAGE_MAX_UPLOAD_MB 必须在 [1, 50] 内")
+        if not 1 <= self.image_prompt_max_chars <= 8000:
+            raise ValueError("IMAGE_PROMPT_MAX_CHARS 必须在 [1, 8000] 内")
+        if not 5 <= self.image_timeout_seconds <= 600:
+            raise ValueError("IMAGE_TIMEOUT_SECONDS 必须在 [5, 600] 内")
+        if not 1 <= self.image_max_generated_bytes <= 64 * 1024 * 1024:
+            raise ValueError("IMAGE_MAX_GENERATED_BYTES 必须在 [1, 67108864] 内")
+        return self
+
+    @property
+    def image_download_host_list(self) -> tuple[str, ...]:
+        return tuple(
+            item.strip().lower()
+            for item in self.image_download_hosts.split(",")
+            if item.strip()
+        )
+
+    @property
+    def vision_enabled(self) -> bool:
+        return bool(self.llm_vision_model.strip())
+
+    @property
+    def vision_base_url(self) -> str:
+        return (self.llm_vision_base_url or self.llm_base_url).strip()
+
+    @property
+    def vision_api_key(self) -> str:
+        value = self.llm_vision_api_key.get_secret_value()
+        return value or self.llm_api_key.get_secret_value()
+
+    @property
+    def image_generation_enabled(self) -> bool:
+        if self.image_provider == "none":
+            return False
+        if self.image_provider == "mock":
+            return True
+        return bool(self.image_model.strip()) and bool(
+            self.image_api_key.get_secret_value()
+        )
 
     @model_validator(mode="after")  # 检查 RAG 参数是否自洽
     def _check_rag_config(self) -> "Settings":

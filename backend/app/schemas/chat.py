@@ -9,7 +9,7 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.ai.providers.base import ChatUsage
 
@@ -17,10 +17,11 @@ MAX_MESSAGE_CHARS = 10000
 
 
 class ChatMode(StrEnum):
-    """创作模式。P0 全部按 chat 处理，枚举先冻结契约。"""
+    """对话模式。`image` 是 P4 的图片生成模式；其余创作模式保留枚举。"""
 
     CHAT = "chat"
     WRITE = "write"
+    IMAGE = "image"
     POLISH = "polish"
     SUMMARIZE = "summarize"
     TRANSLATE = "translate"
@@ -34,7 +35,8 @@ class SearchMode(StrEnum):
 
 
 class ChatStreamRequest(BaseModel):
-    content: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+    # 允许空正文：用户可以只发图片不打字（必须至少带一个附件）。
+    content: str = Field(default="", max_length=MAX_MESSAGE_CHARS)
     # 显式附带的文件；只有这些文件参与本轮检索。
     attachment_ids: list[int] = Field(default_factory=list, max_length=10)
     mode: ChatMode = ChatMode.CHAT
@@ -42,6 +44,15 @@ class ChatStreamRequest(BaseModel):
     # 它只授权 web_search 工具，是否真的调用由模型决定。
     search_mode: SearchMode = SearchMode.OFF
     # 工具能力不再由请求选择：后端按 TOOLS_ENABLED 自动装配，模型按需调用。
+
+    @model_validator(mode="after")
+    def _validate_content(self) -> "ChatStreamRequest":
+        stripped = self.content.strip()
+        if not stripped and not self.attachment_ids:
+            raise ValueError("消息内容或附件至少提供一个")
+        if self.mode == ChatMode.IMAGE and not stripped:
+            raise ValueError("图片生成模式需要输入提示词")
+        return self
 
 
 class UsagePayload(BaseModel):
@@ -114,6 +125,25 @@ class ToolStatusPayload(BaseModel):
     arguments_summary: str | None = None
     duration_ms: int | None = None
     error_code: str | None = None
+
+
+class ImageStatusPayload(BaseModel):
+    """图片生成进度。running 是瞬态；终态由 image / message_end / error 表达。"""
+
+    status: Literal["running", "done"]
+    message: str | None = None
+    count: int | None = None
+
+
+class GeneratedImagePayload(BaseModel):
+    """一张生成完成的图片，前端用 GET /files/{file_id}/content 展示。"""
+
+    file_id: int
+    mime_type: str
+    width: int | None = None
+    height: int | None = None
+    revised_prompt: str | None = None
+    index: int = 0
 
 
 def dump_usage(usage: ChatUsage | None) -> dict[str, int | None] | None:

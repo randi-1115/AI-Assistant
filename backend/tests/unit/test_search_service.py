@@ -155,7 +155,14 @@ async def test_query_is_normalized_and_truncated() -> None:
     assert normalize_query("  a \n b  ") == "a b"
 
 
-def test_detect_time_range_and_topic() -> None:
+def test_detect_time_range_and_topic(monkeypatch) -> None:
+    # 固定在月中：provider_time_range_for 会选择“覆盖窗口的最小范围”，
+    # 月初运行“本月”会被压缩成 week，测试因此依赖运行日期。
+    from datetime import date
+
+    monkeypatch.setattr(
+        "app.search.query_planner.today_local", lambda: date(2026, 12, 20)
+    )
     assert detect_time_range("今天有什么新闻") == "day"
     assert detect_time_range("最近一周AI圈有什么新闻") == "week"
     assert detect_time_range("本月AI进展") == "month"

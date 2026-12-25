@@ -48,10 +48,6 @@ MAX_LOGGED_BODY_CHARS = 500
 
 
 class OpenAICompatibleProvider(LLMProvider):
-    _capabilities = frozenset(
-        {Capability.TEXT_CHAT, Capability.STREAMING, Capability.TOOL_CALLING}
-    )
-
     def __init__(
         self,
         *,
@@ -59,6 +55,9 @@ class OpenAICompatibleProvider(LLMProvider):
         base_url: str,
         api_key: str,
         model: str,
+        vision_model: str | None = None,
+        vision_base_url: str | None = None,
+        vision_api_key: str | None = None,
         timeout_seconds: float = 60.0,
         default_max_output_tokens: int = 2048,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -71,27 +70,58 @@ class OpenAICompatibleProvider(LLMProvider):
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
         self.model = model
+        # 留空表示不支持图片输入；配置后 capabilities 才会报告 VISION。
+        self.vision_model = (vision_model or "").strip() or None
+        # 视觉可以指向另一家 OpenAI 兼容服务；留空时复用主 LLM 的地址与密钥。
+        self.vision_base_url = (vision_base_url or base_url).rstrip("/")
+        self._vision_api_key = vision_api_key or api_key
         self.timeout_seconds = timeout_seconds
         self.default_max_output_tokens = default_max_output_tokens
         # 测试时注入 httpx.MockTransport，从而不联网。
         self._transport = transport
+        capabilities = {Capability.TEXT_CHAT, Capability.STREAMING, Capability.TOOL_CALLING}
+        if self.vision_model:
+            capabilities.add(Capability.VISION)
+        self._capabilities = frozenset(capabilities)
 
     # --- 内部 ---
 
-    def _client(self, timeout_seconds: float | None = None) -> httpx.AsyncClient:
+    def _client(
+        self, timeout_seconds: float | None = None, *, vision: bool = False
+    ) -> httpx.AsyncClient:
         return httpx.AsyncClient(
-            base_url=self.base_url,
+            base_url=self.vision_base_url if vision else self.base_url,
             # 单次调用可以覆盖全局超时：agent 循环会用剩余时间预算收紧每一步。
             timeout=httpx.Timeout(timeout_seconds or self.timeout_seconds),
             headers={
-                "Authorization": f"Bearer {self._api_key}",
+                "Authorization": (
+                    f"Bearer {self._vision_api_key if vision else self._api_key}"
+                ),
                 "Content-Type": "application/json",
             },
             transport=self._transport,
         )
 
     @staticmethod
-    def _message_payload(message: ChatMessage) -> dict[str, Any]:
+    def _content_payload(message: ChatMessage) -> Any:
+        """把消息正文转成 OpenAI 的 content。
+
+        没有图片时保持纯字符串，避免改变文本路径的请求形状；有图片时使用
+        multimodal 的 content 数组。空正文 + 图片时不发空 text part。
+        """
+        if not message.images:
+            return message.content
+        parts: list[dict[str, Any]] = []
+        if message.content:
+            parts.append({"type": "text", "text": message.content})
+        for image in message.images:
+            image_url: dict[str, Any] = {"url": image.data_url}
+            if image.detail:
+                image_url["detail"] = image.detail
+            parts.append({"type": "image_url", "image_url": image_url})
+        return parts
+
+    def _message_payload(self, message: ChatMessage) -> dict[str, Any]:
         """把内部消息转成 OpenAI chat.completions 的形状。"""
         payload: dict[str, Any] = {"role": message.role}
         if message.tool_calls:
@@ -105,10 +135,18 @@ class OpenAICompatibleProvider(LLMProvider):
                 for call in message.tool_calls
             ]
         else:
-            payload["content"] = message.content
+            payload["content"] = self._content_payload(message)
         if message.tool_call_id is not None:
             payload["tool_call_id"] = message.tool_call_id
         return payload
+
+    def _resolve_model(self, messages: Sequence[ChatMessage]) -> str:
+        """带图请求走视觉模型；没配置视觉模型时由调用方在更早处拦下。"""
+        if any(message.images for message in messages):
+            if not self.vision_model:
+                raise LLMUpstreamError("当前模型未配置视觉能力，无法处理图片")
+            return self.vision_model
+        return self.model
 
     def _build_payload(
         self,
@@ -118,14 +156,17 @@ class OpenAICompatibleProvider(LLMProvider):
         stream: bool,
     ) -> dict[str, Any]:
         options = options or ChatOptions()
+        has_images = any(message.images for message in messages)
         payload: dict[str, Any] = {
-            "model": self.model,
+            "model": self._resolve_model(messages),
             "messages": [self._message_payload(m) for m in messages],
             "max_tokens": options.max_output_tokens or self.default_max_output_tokens,
         }
         if options.temperature is not None:
             payload["temperature"] = options.temperature
-        if options.tools:
+        # 多数厂商对「图片 + function calling」组合的支持不一致；本轮图片请求
+        # 明确不暴露工具，工具路径仍保持原样。
+        if options.tools and not has_images:
             payload["tools"] = list(options.tools)
             payload["tool_choice"] = options.tool_choice or "auto"
         if stream:
@@ -201,8 +242,9 @@ class OpenAICompatibleProvider(LLMProvider):
     ) -> ChatResult:
         payload = self._build_payload(messages, options, stream=False)
         timeout = (options or ChatOptions()).timeout_seconds
+        vision = any(message.images for message in messages)
         try:
-            async with self._client(timeout) as client:
+            async with self._client(timeout, vision=vision) as client:
                 response = await client.post(CHAT_COMPLETIONS_PATH, json=payload)
                 if response.status_code >= 400:
                     raise self._map_status_error(response.status_code, response.content)
@@ -230,11 +272,12 @@ class OpenAICompatibleProvider(LLMProvider):
     ) -> AsyncIterator[StreamEvent]:
         payload = self._build_payload(messages, options, stream=True)
         timeout = (options or ChatOptions()).timeout_seconds
+        vision = any(message.images for message in messages)
         finish_reason: str | None = None
         # tool_calls 在流里是分片到达的：按 index 累积 id/name/arguments。
         pending: dict[int, dict[str, str]] = {}
         try:
-            async with self._client(timeout) as client:
+            async with self._client(timeout, vision=vision) as client:
                 async with client.stream("POST", CHAT_COMPLETIONS_PATH, json=payload) as response:
                     if response.status_code >= 400:
                         body = await response.aread()

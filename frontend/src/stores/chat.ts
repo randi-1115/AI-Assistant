@@ -14,6 +14,7 @@ import { isAbortError, regenerateChat, streamChat } from '../api/chat'
 import * as api from '../api/conversations'
 import type {
   ChatMode,
+  GeneratedImagePayload,
   SearchMode,
   SourcePayload,
   SSEHandlers,
@@ -77,6 +78,8 @@ export const useChatStore = defineStore('chat', () => {
     return {
       id: file.file_id,
       name: file.original_name,
+      kind: file.kind,
+      mime_type: file.mime_type,
       parse_status: file.parse_status,
       supported_for_qa: file.supported_for_qa,
       error_message: file.error_message ?? undefined,
@@ -119,6 +122,7 @@ export const useChatStore = defineStore('chat', () => {
     const sources: SourcePayload[] = []
     const toolStatuses: ToolStatusPayload[] = []
     let runningStatus: ToolStatusPayload | null = null
+    const images: GeneratedImagePayload[] = []
 
     const handlers: SSEHandlers = {
       onMessageStart: (payload) => {
@@ -152,6 +156,25 @@ export const useChatStore = defineStore('chat', () => {
             : [...toolStatuses],
         }
       },
+      onImageStatus: (payload) => {
+        const metadata = { ...(assistantMessage.metadata_json ?? {}) }
+        if (payload.status === 'running') {
+          metadata.image_status = {
+            status: 'running',
+            message: payload.message ?? null,
+          }
+        } else {
+          delete metadata.image_status
+        }
+        assistantMessage.metadata_json = metadata
+      },
+      onImage: (payload) => {
+        images.push(payload)
+        assistantMessage.metadata_json = {
+          ...(assistantMessage.metadata_json ?? {}),
+          images: [...images],
+        }
+      },
       onMessageEnd: ({ finish_reason }) => {
         assistantMessage.status = finish_reason === 'error' ? 'failed' : 'complete'
       },
@@ -183,6 +206,12 @@ export const useChatStore = defineStore('chat', () => {
           ...(assistantMessage.metadata_json ?? {}),
           tool_statuses: [...toolStatuses],
         }
+      }
+      // 图片生成的 running 状态也是瞬态：中断/出错时不能一直显示“正在生成”。
+      if (assistantMessage.metadata_json?.image_status) {
+        const metadata = { ...assistantMessage.metadata_json }
+        delete metadata.image_status
+        assistantMessage.metadata_json = metadata
       }
       controller = null
       streaming.value = false

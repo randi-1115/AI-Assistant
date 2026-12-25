@@ -23,6 +23,7 @@ def get_llm_provider() -> LLMProvider:
             stream_delay_ms=settings.mock_stream_delay_ms,
             reply_template=settings.mock_default_reply,
             force_error=settings.mock_force_error,
+            supports_vision=settings.vision_enabled,
         )
 
     if settings.llm_provider == "deepseek":
@@ -32,6 +33,9 @@ def get_llm_provider() -> LLMProvider:
             base_url=settings.llm_base_url,
             api_key=settings.llm_api_key.get_secret_value(),
             model=settings.llm_model,
+            vision_model=settings.llm_vision_model or None,
+            vision_base_url=settings.vision_base_url,
+            vision_api_key=settings.vision_api_key,
             timeout_seconds=settings.llm_timeout_seconds,
             default_max_output_tokens=settings.llm_max_output_tokens,
         )

@@ -7,6 +7,7 @@ endpoint 只做参数绑定与响应序列化；校验、存储、解析都在 F
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, File, Form, Response, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user_id
@@ -46,6 +47,30 @@ async def get_file(
     service = FileService(db)
     attachment = await service.get(file_id, user_id)
     return FileRead.model_validate(attachment)
+
+
+@router.get("/{file_id}/content")
+async def get_file_content(
+    file_id: int,
+    db: AsyncSession = Depends(get_db),
+    user_id: int = Depends(get_current_user_id),
+) -> FileResponse:
+    """内联返回图片字节，供消息缩略图/画廊与下载使用。
+
+    只允许图片（上传图或生成图）；文档正文永远不通过这个端点暴露。
+    """
+    service = FileService(db)
+    attachment, path = await service.open_content(file_id, user_id)
+    return FileResponse(
+        path,
+        media_type=attachment.mime_type or "application/octet-stream",
+        headers={
+            # 不信任浏览器嗅探；文件名不参与 Content-Disposition，避免头注入。
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline",
+            "Cache-Control": "private, max-age=86400",
+        },
+    )
 
 
 @router.delete("/{file_id}", status_code=status.HTTP_204_NO_CONTENT)

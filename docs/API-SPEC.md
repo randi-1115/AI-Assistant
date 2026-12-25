@@ -22,14 +22,17 @@
 {
   "text_chat": true,
   "streaming": true,
-  "vision": false,
+  "vision": true,
   "tool_calling": true,
   "web_search": true,
   "document_qa": true,
+  "image_generation": false,
   "memory": true,
   "mcp": true
 }
 ```
+
+`vision=true` 仅表示后端配置了 `LLM_VISION_MODEL`；`image_generation=true` 仅表示 `IMAGE_PROVIDER` 已配置且模型/密钥齐全。二者都不代表上游一定可用，真实可用性以实测为准。
 
 `memory=true` 表示记忆功能已实现；用户是否开启由 `GET /api/v1/settings` 的 `memory_enabled` 决定，而不是由 capabilities 决定。`mcp=true` 表示 MCP 功能已实现；是否启用、有哪些 server 由 `GET /api/v1/mcp/servers` 反映。
 
@@ -133,7 +136,11 @@
 - 模型不支持原生 tool calling 时，服务端走结构化 JSON 协议兜底，对外事件格式不变。
 - 重新生成没有请求体，`search_mode` / 附件 / `mode` 从最后一条用户消息的 `metadata_json` 继承；写作模式重新生成仍禁用 Agent/MCP 工具，普通聊天按当前配置决定工具能力。
 
+`content` 现在允许为空字符串，但**必须至少带一个 `attachment_ids`**（“只发图不打字”）；`mode=image` 时 `content` 仍是必填提示词。
+
 `attachment_ids` 只接受当前用户自己的文件，去重后最多 10 个；**只有这些文件参与本轮检索**（`document_search` 也只能检索这些文件），不携带附件时不启用 RAG。附件属于其他会话、不存在或不属于当前用户时返回 404；文件已解析失败时不会阻断聊天，只会跳过检索并在提示词中说明资料不足。
+
+图片附件（`kind=image`）不参与文本 RAG：普通/写作模式下会缩放后作为视觉消息发给模型，历史图片只回溯最近 `VISION_HISTORY_TURNS` 轮、最多 `VISION_MAX_IMAGES_PER_REQUEST` 张；带图的轮次禁用 Agent/MCP 工具，仍走 P1（可选联网搜索）。`mode=image` 时附件只接受图片，作为图片生成的参考图，最多 `IMAGE_MAX_REFERENCE_IMAGES` 张；文档附件返回 422。
 
 SSE 事件约定：
 
@@ -160,6 +167,25 @@ event: message_end
 data: {"finish_reason":"stop","usage":{"input_tokens":0,"output_tokens":0}}
 ```
 
+图片生成模式额外发送：
+
+```text
+event: image_status
+data: {"status":"running","message":"正在生成图片…"}
+
+: keepalive
+
+event: image
+data: {"file_id":321,"mime_type":"image/png","width":2048,"height":2048,"revised_prompt":"一只猫","index":0}
+
+event: image_status
+data: {"status":"done","count":1}
+```
+
+`image_status=running` 是瞬态事件；终态由 `image` / `message_end` / `error` 表达。生成期间每 10 秒发一个 SSE 注释行 `: keepalive`，前端解析器必须忽略注释。助手消息的 `metadata_json.images` 保存与 `image` 事件相同的条目，刷新历史后据此渲染画廊；图片本身通过 `GET /files/{file_id}/content` 读取。图片模式的助手正文是简短说明（如“已生成 1 张图片。”）。
+
+图片生成错误码：`image_generation_unavailable`（未配置）、`image_quota_exceeded`（每日额度，429）、`image_auth_failed`、`image_rate_limited`（429）、`image_timeout`（504）、`image_upstream_error`（上游失败/结果非法）、`capability_not_supported`（未启用视觉）。请求体不合法（空提示词、文档附件）在开流前返回 422 普通 JSON 错误。
+
 `source` 默认在 `message_start` 之后、首个 `token` 之前逐条发出，顺序即检索排名：文件来源在前。带附件时的预检索来源在首个 token 前发出；工具（`document_search` / `web_search`）产生的来源在工具执行完成后立即发出，因此可能出现在 `token` 之间。重复来源只发一次，文件片段按 `(file_id, chunk_index)` 去重并全局连续编号。文件来源没有下载端点，`url` 固定为 `null`；联网来源 `url` 必填，并携带 `domain`、规范化后的 `published_date` 与本地排序分数 `score`。文件来源的 `excerpt_number` / `citation_label` 对应提示词里的 `[资料 N]`，只返回实际进入提示词的片段。助手消息的 `metadata_json.sources` 保存同一批来源，`metadata_json.tool_statuses` 保存工具终态（`done`/`empty`/`unavailable`/`failed`），`metadata_json.citation_report` 记录回答中 `[资料 N]` 的引用校验结果；走工具循环时 `metadata_json.agent` 记录 `steps` / `tool_calls` / `limit_reached`；注入记忆时 `metadata_json.memory` 记录 `{ "ids": [...], "count": N }`；刷新历史后可恢复展示。`running` 只是流式瞬态事件，不落库。搜索失败或空结果时不会产生 web `source`。
 
 `tool_status` 在 agent 模式下会按工具调用逐个出现，字段：
@@ -185,6 +211,8 @@ data: {"finish_reason":"stop","usage":{"input_tokens":0,"output_tokens":0}}
 {
   "file_id": 12,
   "original_name": "报告.pdf",
+  "mime_type": "application/pdf",
+  "kind": "document",
   "size_bytes": 123456,
   "parse_status": "ready",
   "supported_for_qa": true,
@@ -192,14 +220,19 @@ data: {"finish_reason":"stop","usage":{"input_tokens":0,"output_tokens":0}}
 }
 ```
 
-首版支持 PDF、DOCX、TXT、MD/RST、CSV/JSON/YAML/TOML/INI/XML/HTML/CSS 与常见代码文本扩展名；**图片在阶段 2 不接受**，返回 415。验证真实文件类型（魔数/容器结构）、大小和扩展名；存储名由服务器生成，用户文件名不参与磁盘路径。单文件上限默认 20MB。
+文档支持 PDF、DOCX、TXT、MD/RST、CSV/JSON/YAML/TOML/INI/XML/HTML/CSS 与常见代码文本扩展名，单文件默认上限 20MB。
+
+**图片（P4）** 支持 PNG/JPEG/WebP/GIF，单张默认上限 10MB：上传时用 Pillow 真正解码校验魔数与格式（扩展名不符、损坏图、SVG/BMP 一律 415），像素数超过 `VISION_MAX_IMAGE_PIXELS` 拒绝。图片 `kind=image`、`parse_status=ready`、`supported_for_qa=false`，不切块；未配置视觉或生图服务时返回 `400 capability_not_supported`。验证真实文件类型、大小和扩展名；存储名由服务器生成，用户文件名不参与磁盘路径。
 
 解析在上传请求内同步完成：返回时 `parse_status` 已是 `ready` 或 `failed`。内容无法解析（空文本、扫描版 PDF、损坏文档）返回 `201` 且 `parse_status="failed"`、`error_message` 说明原因，文件保留供用户查看状态；扩展名/真实类型不匹配或超限则直接拒绝，不落库。
 
 错误码：`413 file_too_large`、`415 unsupported_file_type`、`415 invalid_file_content`、`422 invalid_file_name`、`404 conversation_not_found`。
 
 ### `GET /api/v1/files/{file_id}`
-读取文件元数据与解析状态，返回 `file_id`、`conversation_id`、`original_name`、`mime_type`、`extension`、`size_bytes`、`parse_status`、`supported_for_qa`、`error_message`、`created_at`；不返回 `storage_key` 或服务器物理路径。不存在或不属于当前用户均返回 404。
+读取文件元数据与解析状态，返回 `file_id`、`conversation_id`、`original_name`、`mime_type`、`kind`、`extension`、`size_bytes`、`parse_status`、`supported_for_qa`、`error_message`、`created_at`；不返回 `storage_key` 或服务器物理路径。不存在或不属于当前用户均返回 404。
+
+### `GET /api/v1/files/{file_id}/content`
+内联返回图片字节（`kind` 为 `image` 或 `generated`），用于消息缩略图、生成结果画廊与下载。响应头带 `X-Content-Type-Options: nosniff`、`Content-Disposition: inline`、`Cache-Control: private, max-age=86400`。不存在/不属于当前用户返回 404；文档返回 `415 unsupported_file_type`，绝不在这个端点暴露文档正文。
 
 ### `DELETE /api/v1/files/{file_id}`
 先检查归属，删除文件元数据、关联分块与服务器文件，返回 `204`。删除会话时，其附件、分块与磁盘文件会级联删除。

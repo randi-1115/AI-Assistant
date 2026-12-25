@@ -43,13 +43,31 @@ class ToolCall:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageInput:
+    """一张要送给视觉模型的图片。
+
+    统一用 data URL（`data:image/jpeg;base64,...`），避免把用户私有图片放到
+    公网可访问的 URL 上；供应商 adapter 负责把它翻译成自己的字段。
+    """
+
+    data_url: str
+    detail: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ChatMessage:
     role: str
     content: str
+    # 用户消息可携带图片；默认空，文本路径保持原样。
+    images: tuple[ImageInput, ...] = ()
     # assistant 消息可携带模型请求的工具调用。
     tool_calls: tuple[ToolCall, ...] = ()
     # role=tool 的消息必须带上它回应的 tool_call.id。
     tool_call_id: str | None = None
+
+    @property
+    def has_images(self) -> bool:
+        return bool(self.images)
 
 
 @dataclass(frozen=True, slots=True)

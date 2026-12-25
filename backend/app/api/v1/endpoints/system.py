@@ -30,6 +30,8 @@ async def capabilities(provider: LLMProvider = Depends(llm_provider_dep)) -> dic
         # 文件问答已实现；联网搜索取决于是否配置了真实 key。
         "web_search": search_available(settings),
         "document_qa": True,
+        # 图片生成取决于 IMAGE_PROVIDER/IMAGE_MODEL/IMAGE_API_KEY 是否配齐。
+        "image_generation": settings.image_generation_enabled,
         "memory": True,
         # MCP 功能已实现；是否启用/有哪些 server 由 GET /mcp/servers 反映。
         "mcp": True,

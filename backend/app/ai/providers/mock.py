@@ -79,9 +79,6 @@ def _last_user_content(messages: Sequence[ChatMessage]) -> str:
 
 class MockProvider(LLMProvider):
     name = "mock"
-    _capabilities = frozenset(
-        {Capability.TEXT_CHAT, Capability.STREAMING, Capability.TOOL_CALLING}
-    )
 
     def __init__(
         self,
@@ -91,12 +88,22 @@ class MockProvider(LLMProvider):
         reply_template: str = DEFAULT_REPLY_TEMPLATE,
         force_error: str = "",
         model_name: str = "mock-model",
+        supports_vision: bool = False,
     ) -> None:
         self.chunk_size = max(1, chunk_size)
         self.stream_delay_ms = max(0, stream_delay_ms)
         self.reply_template = reply_template
         self.force_error = force_error.strip().lower()
         self.model_name = model_name
+        self.supports_vision = supports_vision
+        capabilities = {
+            Capability.TEXT_CHAT,
+            Capability.STREAMING,
+            Capability.TOOL_CALLING,
+        }
+        if supports_vision:
+            capabilities.add(Capability.VISION)
+        self._capabilities = frozenset(capabilities)
 
     # --- 内部 ---
 
@@ -129,10 +136,15 @@ class MockProvider(LLMProvider):
 
     def _build_reply(self, messages: Sequence[ChatMessage]) -> str:
         try:
-            return self.reply_template.format(message_count=len(messages))
+            reply = self.reply_template.format(message_count=len(messages))
         except (KeyError, IndexError, ValueError):
             # 用户自定义 MOCK_DEFAULT_REPLY 时可能带了别的占位符，不要因此炸掉。
-            return self.reply_template
+            reply = self.reply_template
+        image_count = sum(len(message.images) for message in messages)
+        if image_count:
+            # 让离线联调和集成测试都能确认图片确实被组装进了请求。
+            reply = f"（已收到 {image_count} 张图片）{reply}"
+        return reply
 
     @staticmethod
     def _tool_markers(messages: Sequence[ChatMessage]) -> list[ToolCall]:

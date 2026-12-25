@@ -1,28 +1,30 @@
-/** “帮我写作”单一模式：普通对话 chat ↔ 写作模式 write。 */
+/** 兼容层：模式工具已迁移到 chat-mode.ts。
+ *
+ * 保留这些别名，避免旧引用/旧测试一次性大改；新代码请直接 import chat-mode。
+ */
 
 import type { ChatMode } from '../types/chat'
+import { DEFAULT_MODE, WRITING_MODE, parseChatMode, chatModeStorageKey } from './chat-mode'
 
-export const DEFAULT_MODE: ChatMode = 'chat'
-export const WRITING_MODE: ChatMode = 'write'
-export const WRITING_MODE_LABEL = '帮我写作'
-export const WRITING_PLACEHOLDER = '输入主题和写作要求'
-export const DEFAULT_PLACEHOLDER = '给 AI 发送消息…'
+export {
+  DEFAULT_MODE,
+  DEFAULT_PLACEHOLDER,
+  WRITING_MODE,
+  WRITING_MODE_LABEL,
+  WRITING_PLACEHOLDER,
+  isWritingMode,
+} from './chat-mode'
 
-export function isWritingMode(mode: ChatMode): boolean {
-  return mode === WRITING_MODE
-}
-
-/** 只接受 write；其他值（包括旧版 polish/translate）回退普通对话。 */
 export function parseWritingMode(raw: unknown): ChatMode {
-  return raw === WRITING_MODE ? WRITING_MODE : DEFAULT_MODE
+  return parseChatMode(raw)
 }
 
 export function writingModeStorageKey(conversationId: number | null): string {
-  return `ai-assistant.chat-mode.${conversationId ?? 'new'}`
+  return chatModeStorageKey(conversationId)
 }
 
 export function writingModeFromMetadata(
   metadata: Record<string, unknown> | null | undefined,
 ): ChatMode {
-  return parseWritingMode(metadata?.mode)
+  return parseChatMode(metadata?.mode) === WRITING_MODE ? WRITING_MODE : DEFAULT_MODE
 }

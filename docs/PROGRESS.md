@@ -1,7 +1,7 @@
 # 项目进度笔记
 
 > 目的：减少每次从头翻代码。改功能前先看这里，再按需深入具体文件。
-> 最后更新：2026-11-30
+> 最后更新：2026-12-05
 
 ## 当前阶段
 
@@ -13,9 +13,21 @@
 | P2 Agent 工具循环 | 已完成 |
 | P3 记忆/设置（简化版） | 已完成（自定义指令/记忆列表未做） |
 | P3 帮我写作模式 | 已完成（文章/润色/续写/大纲/总结） |
+| P4 图片理解 + 图片生成 | 已完成（文生图/参考图改图；语音未做） |
 | P6 MCP Stdio 切片 | 已完成（tools/resources/prompts；HTTP/插件/工作模式未做） |
 
 产品定位：豆包式网页版个人 AI 助手（视频除外）+ Agent 工程作品。
+
+## 2026-12-05 P4 多模态
+
+- **图片理解**：常规聊天 / 帮我写作可上传 PNG/JPEG/WebP/GIF，模型看图回答；支持只发图不打字。理解侧用 `deepseek-flash`（复用主 key），`LLM_VISION_MODEL` 留空即禁用。视觉地址/密钥可单独配（`LLM_VISION_BASE_URL/API_KEY`），换供应商不改代码。
+- **图片生成**：输入框新增「图片生成」chip（`mode=image`），与“帮我写作”同形态；文生图 + 1–4 张参考图改图，供应商为火山方舟 Seedream（`IMAGE_PROVIDER=volcengine`）。没有方舟 key 时可设 `IMAGE_PROVIDER=mock` 跑通 UI。生成结果落盘为 `kind=generated` 附件，SSE 用 `image_status`/`image`/`keepalive`，消息 metadata 存 `images`。
+- **数据**：迁移 `e3f4a5b6c7d8` 给 `attachments` 加 `kind`（`document|image|generated`）；图片不切块、不进文本 RAG；`supported_for_qa` 只在文档 ready 时为真。
+- **上传/读取**：图片用 Pillow 真实解码校验（拒绝 SVG/BMP、伪造扩展名、超像素）；新增 `GET /files/{id}/content` 内联返回图片字节（归属校验 + nosniff），文档访问该端点返回 415。
+- **限制**：单次最多 4 张、只回溯最近 2 轮用户图片、送模型前缩放到最长边 1568；生图每用户每日默认 20 张；图片+工具不混用（带图轮次 `agent_mode=off`，仍可用联网搜索）。
+- **测试**：后端 unit 429、integration 138 全绿；前端 42、type-check、build 通过；`eval_p4.py --mode mock` 3/3；`--mode real` 三项真实通过（视觉约 4–6s，Seedream 2K 文生图约 19s，`doubao-seedream-5-5-261028`，b64_json 返回 2048×2048 PNG）；参考图改图也已用真实 API 单独验证通过（`image` 数组 + data URL）。
+- **配置坑**：`IMAGE_BASE_URL` 只写 API 根（`https://ark.cn-beijing.volces.com/api/v3`）。写成完整 `/images/generations` 会重复拼接导致方舟 500；适配器现在会自动去掉重复后缀。
+- **已知边界**：生图模式不做“继续改同一张”的多轮上下文、LLM 改写提示词；语音顺延 P4b。
 
 ## 2026-11-30 帮我写作模式
 
@@ -95,7 +107,12 @@
 | `services/memory_service.py` | 注入上下文、清空、后台提炼；默认开启 |
 | `services/memory_selection.py` | 纯函数：打分/选择/提示词块/JSON 解析/节流 |
 | `services/settings_service.py` | 用户设置读取与开关更新 |
-| `ai/providers/` | mock / OpenAI 兼容 adapter；`ChatOptions.tools`、流式 `delta.tool_calls` |
+| `ai/providers/` | mock / OpenAI 兼容 adapter；`ChatOptions.tools`、流式 `delta.tool_calls`；`ChatMessage.images` 视觉消息 |
+| `rag/images.py` | 图片扩展名白名单、Pillow 校验、送模型前缩放/重编码、生成图字节校验 |
+| `services/vision_service.py` | 历史图片收集、归属校验、张数/字节上限、构造 `ImageInput` |
+| `images/` | 图片生成供应商抽象；`volcengine.py`（Seedream）、`mock.py`、`registry.py` |
+| `services/image_generation_service.py` | 生图配额、参考图、调用供应商、校验落盘、生成图清理 |
+| `api/v1/sse.py` | SSE 编码；图片生成期间输出 `: keepalive` 注释 |
 | `search/` | P1.5 查询规划、排序、正文抽取、缓存、Tavily/SerpApi |
 | `rag/` | 解析、切块、关键词检索、引用校验 |
 | `core/config.py` | `TOOLS_ENABLED`、`AGENT_MAX_TOOL_CALLS`、超时等 |
@@ -109,7 +126,10 @@
 | `views/SettingsView.vue` | 设置页：记忆开关、条数、清空全部、MCP 只读状态 |
 | `views/ChatView.vue` | 写作模式本地持久化、首次发送迁移、传 mode |
 | `components/chat/ChatInput.vue` | “帮我写作”入口/chip、写作占位符、发送带 mode |
-| `utils/writing-mode.ts` | 模式标签/占位符/localStorage key/metadata 解析 |
+| `utils/chat-mode.ts` | chat/write/image 的模式标签/占位符/localStorage key/metadata 解析 |
+| `utils/writing-mode.ts` | 兼容层，转发到 `chat-mode.ts` |
+| `components/chat/ImageGallery.vue` | 助手生成图画廊：大图/下载/新窗口 |
+| `api/files.ts` | 上传/元数据；`fileContentUrl()` 供缩略图与下载 |
 | `stores/chat.ts` | 临时消息、SSE 处理、来源/工具状态合并；metadata 带 mode |
 | `stores/settings.ts` | 记忆开关/条数/清空状态 |
 | `stores/mcp.ts` / `api/mcp.ts` | MCP 只读状态 |
@@ -137,6 +157,8 @@ cd backend
 .venv/Scripts/python.exe -m pytest tests/integration   # 需要 TEST_DATABASE_URL/MySQL
 .venv/Scripts/python.exe scripts/eval_p2.py --mode mock
 .venv/Scripts/python.exe scripts/eval_p2.py --mode real
+.venv/Scripts/python.exe scripts/eval_p4.py --mode mock
+.venv/Scripts/python.exe scripts/eval_p4.py --mode real
 
 # 前端
 cd frontend
@@ -152,7 +174,8 @@ npm run build
 - 工具消息不写入 `messages`，后续轮次不重放工具上下文。
 - 检索是关键词 + 中文 bigram，无向量/embedding；`rag/` 的 `Retriever` 是将来替换的接缝。
 - 真实 web 评测非确定性且偏慢（搜索重试）。
-- 图片上传仍拒绝（415）；视觉/语音在 P4。
+- 图片：只收 PNG/JPEG/WebP/GIF，不收 SVG/BMP；扫描版 PDF 仍不 OCR。Seedream 的模型 ID/参考图字段以方舟控制台实测为准；生图模式不继承多轮“继续改同一张”的上下文，也不用 LLM 改写提示词。
+- 语音（ASR/TTS）尚未做，顺延 P4b。
 - `ChatMode` 枚举已冻结但行为仍是普通 chat（创作模式未做）。
 - 长期记忆默认开启；本轮只能看条数并清空全部，不能逐条查看/编辑/删除，也没有自定义指令。
 - 自动提炼会额外调用模型；mock provider 不会产生真实记忆，真实验收需 `LLM_PROVIDER=deepseek`。
@@ -165,6 +188,10 @@ npm run build
 - **附件混合检索**：预检索保证文件问答稳定，`document_search` 保留给追问/补充。
 - **`TOOLS_ENABLED` 作为 kill switch**：为空时完整回落 P1，便于排障与灰度。
 - **不把 `agent_mode` 写回请求**：前端不再暴露实现概念；旧客户端多传字段会被忽略。
+- **视觉用 DeepSeek `deepseek-flash`**：复用现有 key，单图约 384 tokens；视觉 base_url/key/model 可独立配置，换供应商不改代码。
+- **生图用 Seedream（方舟）**：国内价格低、用户有免费额度；适配器隔离模型 ID 与参数。`IMAGE_PROVIDER=mock` 用于零成本联调。
+- **图片不进文本 RAG**：图片没有分块；`kind` 显式区分 `document/image/generated`，避免把生成图或参考图误当资料检索。
+- **带图轮次禁用 Agent/MCP**：图片 + function calling 的兼容性不稳定；图片请求仍可走 P1 的联网搜索。
 
 ## 下一步
 
@@ -172,4 +199,4 @@ npm run build
 - 自定义指令、记忆列表/单条编辑删除（如果后续需要）。
 - 真实模型下跑一次记忆提炼/注入验收，并把结果补到 `docs/P3-MEMORY.md`。
 - MCP 后续：HTTP/SSE 传输、`list_changed` 热更新/重启、插件 manifest、工作模式、per-user 隔离。
-- P4：图像理解、语音输入/朗读。
+- P4b：语音输入/朗读（ASR/TTS）；生图多轮改图、提示词润色、放大/抠图。

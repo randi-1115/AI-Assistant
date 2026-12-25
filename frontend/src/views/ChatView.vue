@@ -12,9 +12,10 @@ import type { ChatMode, SearchMode } from '../types/chat'
 import type { UploadedFile } from '../types/file'
 import {
   DEFAULT_MODE,
-  parseWritingMode,
-  writingModeStorageKey,
-} from '../utils/writing-mode'
+  IMAGE_MODE,
+  chatModeStorageKey,
+  parseChatMode,
+} from '../utils/chat-mode'
 
 const conversations = useConversationsStore()
 const chat = useChatStore()
@@ -26,7 +27,7 @@ const mode = ref<ChatMode>(readStoredMode(null))
 
 function readStoredMode(conversationId: number | null): ChatMode {
   try {
-    return parseWritingMode(localStorage.getItem(writingModeStorageKey(conversationId)))
+    return parseChatMode(localStorage.getItem(chatModeStorageKey(conversationId)))
   } catch {
     // 隐私模式/禁用存储时回退普通对话。
     return DEFAULT_MODE
@@ -35,15 +36,23 @@ function readStoredMode(conversationId: number | null): ChatMode {
 
 function writeStoredMode(conversationId: number | null, value: ChatMode): void {
   try {
-    localStorage.setItem(writingModeStorageKey(conversationId), value)
+    localStorage.setItem(chatModeStorageKey(conversationId), value)
   } catch {
     // 存储失败不影响当前会话内使用。
   }
 }
 
+/** 后端没启用图片生成时，不保留可能从旧版本存下来的 image 模式。 */
+function normalizeMode(value: ChatMode): ChatMode {
+  if (value === IMAGE_MODE && !capabilities.value?.image_generation) {
+    return DEFAULT_MODE
+  }
+  return value
+}
+
 onMounted(async () => {
   await Promise.all([conversations.load(), conversations.loadCapabilities()])
-  mode.value = readStoredMode(currentId.value)
+  mode.value = normalizeMode(readStoredMode(currentId.value))
   if (currentId.value !== null) {
     await chat.loadMessages(currentId.value)
   }
@@ -52,7 +61,7 @@ onMounted(async () => {
 // 切换会话时加载对应历史与写作模式。所有加载都经过 chat store 的加载令牌，
 // 因此这个 watcher 和「用户立刻开始发消息」不会互相覆盖。
 watch(currentId, async (conversationId) => {
-  mode.value = readStoredMode(conversationId)
+  mode.value = normalizeMode(readStoredMode(conversationId))
   if (conversationId === null) {
     chat.clear()
     return
@@ -117,6 +126,8 @@ async function handleRegenerate(): Promise<void> {
       :conversation-id="currentId"
       :mode="mode"
       :web-search-available="capabilities?.web_search ?? true"
+      :vision-available="capabilities?.vision ?? false"
+      :image-generation-available="capabilities?.image_generation ?? false"
       @send="handleSend"
       @mode-change="handleModeChange"
       @stop="chat.stop()"

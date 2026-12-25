@@ -11,6 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict
 
 ParseStatus = Literal["pending", "processing", "ready", "failed", "unsupported"]
+FileKind = Literal["document", "image", "generated"]
 
 
 class FileUploadResponse(BaseModel):
@@ -18,6 +19,8 @@ class FileUploadResponse(BaseModel):
 
     file_id: int
     original_name: str
+    mime_type: str | None = None
+    kind: FileKind
     size_bytes: int
     parse_status: ParseStatus
     supported_for_qa: bool
@@ -31,6 +34,7 @@ class FileRead(BaseModel):
     conversation_id: int | None = None
     original_name: str
     mime_type: str | None = None
+    kind: FileKind
     extension: str
     size_bytes: int
     parse_status: ParseStatus

@@ -6,6 +6,8 @@
 
 import type {
   ChatStreamRequest,
+  GeneratedImagePayload,
+  ImageStatusPayload,
   MessageEndPayload,
   MessageStartPayload,
   SourcePayload,
@@ -71,6 +73,12 @@ async function streamRequest(
           break
         case 'tool_status':
           handlers.onToolStatus?.(data as ToolStatusPayload)
+          break
+        case 'image_status':
+          handlers.onImageStatus?.(data as ImageStatusPayload)
+          break
+        case 'image':
+          handlers.onImage?.(data as GeneratedImagePayload)
           break
         default:
           break

@@ -132,6 +132,52 @@ class CapabilityNotSupported(LLMError):
     message = "当前模型不支持该能力"
 
 
+# --- 图片生成 ---
+class ImageGenerationError(AppError):
+    code = "image_generation_error"
+    status_code = 502
+    message = "图片生成失败"
+
+
+class ImageGenerationUnavailable(ImageGenerationError):
+    code = "image_generation_unavailable"
+    status_code = 400
+    message = "当前未启用图片生成"
+
+
+class ImageAuthError(ImageGenerationError):
+    code = "image_auth_failed"
+    message = "图片生成服务鉴权失败，请检查后端配置的 API Key"
+
+
+class ImageRateLimitError(ImageGenerationError):
+    code = "image_rate_limited"
+    status_code = 429
+    message = "图片生成服务请求过于频繁，请稍后再试"
+
+
+class ImageTimeoutError(ImageGenerationError):
+    code = "image_timeout"
+    status_code = 504
+    message = "图片生成超时"
+
+
+class ImageUpstreamError(ImageGenerationError):
+    code = "image_upstream_error"
+    message = "图片生成服务返回了错误"
+
+
+class ImageQuotaExceeded(ImageGenerationError):
+    code = "image_quota_exceeded"
+    status_code = 429
+    message = "今日图片生成额度已用完"
+
+
+class TooManyReferenceImages(ValidationAppError):
+    code = "too_many_reference_images"
+    message = "参考图数量超过限制"
+
+
 def error_response(status_code: int, code: str, message: str) -> JSONResponse:
     """统一的错误响应。
 

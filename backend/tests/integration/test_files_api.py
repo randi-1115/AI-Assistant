@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import zipfile
 
 from httpx import AsyncClient
+from PIL import Image
 from sqlalchemy import text
 
 from app.core.config import get_settings
@@ -18,6 +20,12 @@ from tests.integration.conftest import (
     create_other_users_conversation,
     upload_file,
 )
+
+
+def png_bytes(size: tuple[int, int] = (8, 8)) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", size, (200, 30, 40)).save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 async def _attachment_count() -> int:
@@ -96,11 +104,80 @@ async def test_upload_rejects_unsupported_extension(client: AsyncClient):
     assert await _attachment_count() == 0
 
 
-async def test_upload_rejects_image_for_now(client: AsyncClient):
+async def test_upload_image_is_ready_and_not_indexed(client: AsyncClient, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_vision_model", "vision-test")
+    response = await upload_file(client, name="photo.png", content=png_bytes())
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["kind"] == "image"
+    assert body["mime_type"] == "image/png"
+    assert body["parse_status"] == "ready"
+    # 图片不参与文本问答，也没有分块。
+    assert body["supported_for_qa"] is False
+    row = await attachment_row(body["file_id"])
+    assert row is not None and row.kind == "image"
+    assert await chunk_rows(row.id) == []
+
+
+async def test_image_content_endpoint_serves_bytes(client: AsyncClient, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_vision_model", "vision-test")
+    content = png_bytes()
+    response = await upload_file(client, name="photo.png", content=content)
+    file_id = response.json()["file_id"]
+
+    served = await client.get(f"/api/v1/files/{file_id}/content")
+    assert served.status_code == 200
+    assert served.content == content
+    assert served.headers["content-type"] == "image/png"
+    assert served.headers["x-content-type-options"] == "nosniff"
+
+
+async def test_content_endpoint_rejects_documents(client: AsyncClient):
+    response = await upload_file(client, name="notes.txt")
+    file_id = response.json()["file_id"]
+    served = await client.get(f"/api/v1/files/{file_id}/content")
+    assert served.status_code == 415
+    assert served.json()["error"]["code"] == "unsupported_file_type"
+
+
+async def test_content_endpoint_hides_other_users_files(client: AsyncClient):
+    other_id = await create_other_users_attachment()
+    served = await client.get(f"/api/v1/files/{other_id}/content")
+    assert served.status_code == 404
+
+
+async def test_upload_image_requires_vision_or_generation(client: AsyncClient, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_vision_model", "")
+    monkeypatch.setattr(settings, "image_provider", "none")
+    response = await upload_file(client, name="photo.png", content=png_bytes())
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "capability_not_supported"
+    assert await _attachment_count() == 0
+
+
+async def test_upload_rejects_invalid_image_bytes(client: AsyncClient, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_vision_model", "vision-test")
     response = await upload_file(client, name="photo.png", content=b"\x89PNG\r\n\x1a\n")
     assert response.status_code == 415
-    assert response.json()["error"]["code"] == "unsupported_file_type"
+    assert response.json()["error"]["code"] == "invalid_file_content"
     assert await _attachment_count() == 0
+
+
+async def test_upload_rejects_svg_and_bmp(client: AsyncClient, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "llm_vision_model", "vision-test")
+    svg = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+    response = await upload_file(client, name="x.svg", content=svg)
+    assert response.status_code == 415
+    assert response.json()["error"]["code"] == "unsupported_file_type"
+    bmp = b"BM" + b"\x00" * 32
+    response = await upload_file(client, name="x.bmp", content=bmp)
+    assert response.status_code == 415
+    assert response.json()["error"]["code"] == "unsupported_file_type"
 
 
 async def test_upload_rejects_pdf_magic_mismatch(client: AsyncClient):

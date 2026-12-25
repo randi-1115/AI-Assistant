@@ -9,10 +9,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from sqlalchemy import delete, select, update
+from datetime import datetime
+
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.attachment import (
+    KIND_DOCUMENT,
+    KIND_GENERATED,
     PARSE_FAILED,
     PARSE_PENDING,
     PARSE_PROCESSING,
@@ -38,6 +42,7 @@ class AttachmentRepository:
         mime_type: str | None = None,
         sha256: str | None = None,
         parse_status: str = PARSE_PENDING,
+        kind: str = KIND_DOCUMENT,
         error_message: str | None = None,
     ) -> Attachment:
         attachment = Attachment(
@@ -49,6 +54,7 @@ class AttachmentRepository:
             extension=extension,
             size_bytes=size_bytes,
             sha256=sha256,
+            kind=kind,
             parse_status=parse_status,
             error_message=error_message,
         )
@@ -149,6 +155,7 @@ class AttachmentRepository:
             .join(Attachment, DocumentChunk.attachment_id == Attachment.id)
             .where(
                 Attachment.user_id == user_id,
+                Attachment.kind == KIND_DOCUMENT,
                 Attachment.parse_status == PARSE_READY,
                 Attachment.id.in_(list(attachment_ids)),
             )
@@ -160,6 +167,19 @@ class AttachmentRepository:
             .limit(limit)
         )
         return [(chunk, attachment) for chunk, attachment in result.all()]
+
+    async def count_generated_since(self, user_id: int, since: datetime) -> int:
+        """统计用户从 since 起生成了多少张图，用于每日配额。"""
+        result = await self.session.execute(
+            select(func.count())
+            .select_from(Attachment)
+            .where(
+                Attachment.user_id == user_id,
+                Attachment.kind == KIND_GENERATED,
+                Attachment.created_at >= since,
+            )
+        )
+        return int(result.scalar_one() or 0)
 
     async def fail_incomplete(self) -> int:
         """启动时把上次异常退出遗留的 pending/processing 附件标为 failed。"""

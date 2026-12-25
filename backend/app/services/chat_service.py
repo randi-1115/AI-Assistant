@@ -26,23 +26,40 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.ai.prompts.system import (
     AGENT_TOOL_PROMPT,
+    IMAGE_UNDERSTANDING_PROMPT,
     MCP_TOOL_PROMPT,
     TITLE_SYSTEM_PROMPT,
     get_system_prompt,
 )
-from app.ai.providers.base import ChatMessage, ChatOptions, LLMProvider, ROLE_USER
+from app.ai.providers.base import (
+    Capability,
+    ChatMessage,
+    ChatOptions,
+    LLMProvider,
+    ROLE_USER,
+)
 from app.core.config import Settings, get_settings
 from app.core.errors import (
     AppError,
+    CapabilityNotSupported,
     ConversationNotFound,
     FileNotFound,
+    ImageGenerationUnavailable,
     LLMError,
     TooManyAttachments,
+    TooManyReferenceImages,
     ValidationAppError,
 )
 from app.core.logging import get_request_id
 from app.db.session import SessionLocal
-from app.models.attachment import PARSE_READY, Attachment
+from app.images.base import ImageGenerationProvider
+from app.models.attachment import (
+    KIND_DOCUMENT,
+    KIND_GENERATED,
+    KIND_IMAGE,
+    PARSE_READY,
+    Attachment,
+)
 from app.models.conversation import DEFAULT_CONVERSATION_TITLE
 from app.rag.pipeline import (
     build_excerpts,
@@ -74,7 +91,13 @@ from app.search.service import SearchOutcome, SearchService
 from app.services.agent_service import AgentService, AgentTurnContext, TurnState
 from app.services.context_builder import build_context
 from app.services.file_service import attachment_snapshot
+from app.services.image_generation_service import (
+    ImageGenerationService,
+    image_metadata,
+)
 from app.services.memory_service import MemoryExtractionService, load_memory_context
+from app.services.vision_service import build_vision_context
+from app.storage import get_storage
 
 logger = logging.getLogger(__name__)
 
@@ -116,8 +139,14 @@ class PreparedTurn:
     memory_ids: list[int] = field(default_factory=list)
     # 本轮是否有可用的 MCP 工具；用于系统提示词和测试。
     mcp_enabled: bool = False
-    # 本轮模式：chat / write；写入用户消息 metadata，重新生成继承。
+    # 本轮模式：chat / write / image；写入用户消息 metadata，重新生成继承。
     mode: str = ChatMode.CHAT.value
+    # 本轮是否确实注入了图片（决定用视觉模型、记录模型名）。
+    vision_required: bool = False
+    image_count: int = 0
+    # 图片生成模式的提示词与参考图 id。
+    image_prompt: str = ""
+    image_reference_ids: list[int] = field(default_factory=list)
 
 
 def fallback_title(content: str) -> str:
@@ -164,12 +193,21 @@ def _compose_system_prompt(
     memory_block: str | None = None,
     mcp_enabled: bool = False,
     mode: str = ChatMode.CHAT.value,
+    image_count: int = 0,
+    vision_truncated: bool = False,
 ) -> str:
     system_prompt = get_system_prompt(mode)
     if memory_block:
         system_prompt = f"{system_prompt}\n\n{memory_block}"
     if rag_block:
         system_prompt = f"{system_prompt}\n\n{rag_block}"
+    if image_count:
+        system_prompt = f"{system_prompt}\n\n{IMAGE_UNDERSTANDING_PROMPT}"
+        if vision_truncated:
+            system_prompt += (
+                "\n历史图片较多，只发送了最近的一部分；如果用户询问更早的图片，"
+                "请说明你看不到该图片，并请用户重新发送。"
+            )
     if agent_mode == "auto":
         system_prompt = f"{system_prompt}\n\n{AGENT_TOOL_PROMPT}"
         if mcp_enabled:
@@ -213,8 +251,13 @@ class ChatService:
         options_factory: Callable[[], ChatOptions] | None = None,
         search_service: SearchService | None = None,
         mcp_manager: Any | None = None,
+        image_provider: ImageGenerationProvider | None = None,
     ) -> None:
         self.provider = provider
+        self.image_provider = image_provider
+        self.image_service = ImageGenerationService(
+            image_provider, session_factory=session_factory
+        )
         self.session_factory = session_factory
         self._options_factory = options_factory or self._default_options
         self.search_service = search_service or SearchService(get_settings())
@@ -305,8 +348,12 @@ class ChatService:
                 if attachment.id in unclaimed:
                     attachment.conversation_id = conversation_id
 
+        # 只有文档参与文本检索；图片没有分块，交给视觉链路。
         ready_ids = [
-            attachment.id for attachment in scoped if attachment.parse_status == PARSE_READY
+            attachment.id
+            for attachment in scoped
+            if attachment.parse_status == PARSE_READY
+            and attachment.kind == KIND_DOCUMENT
         ]
         retrieved = []
         if ready_ids:
@@ -345,15 +392,22 @@ class ChatService:
         settings = get_settings()
         search_mode = "auto" if search_mode == "auto" else "off"
         chat_mode = _normalize_chat_mode(mode)
+        is_image_mode = chat_mode == ChatMode.IMAGE.value
         creative = chat_mode != ChatMode.CHAT.value
+        if is_image_mode:
+            if self.image_provider is None or not settings.image_generation_enabled:
+                raise ImageGenerationUnavailable()
+            if not content.strip():
+                raise ValidationAppError("图片生成模式需要输入提示词")
+            if len(content.strip()) > settings.image_prompt_max_chars:
+                raise ValidationAppError(
+                    f"提示词最多 {settings.image_prompt_max_chars} 个字符"
+                )
+            search_mode = "off"
         # 不再由请求选择：本地工具或 MCP 工具可用即走工具循环，模型按需调用。
         # 创作模式禁用 Agent/MCP 工具，走 P1 路径，但附件 RAG/联网搜索仍可用。
         mcp_enabled = bool(self.mcp_manager and self.mcp_manager.has_tools)
-        agent_mode = (
-            "off"
-            if creative
-            else _normalize_agent_mode("auto", settings, mcp_tools=mcp_enabled)
-        )
+
         async with self.session_factory() as session:
             conversations = ConversationRepository(session)
             conversation = await conversations.get_owned(conversation_id, user_id)
@@ -371,6 +425,44 @@ class ChatService:
                 attachment_ids=attachment_ids,
                 strict=True,
             )
+
+            image_reference_ids: list[int] = []
+            has_current_images = False
+            if is_image_mode:
+                non_images = [item for item in attachments if item.kind != KIND_IMAGE]
+                if non_images:
+                    raise ValidationAppError("图片生成模式只接受参考图片，不能使用文档")
+                image_reference_ids = [item.id for item in attachments]
+                if len(image_reference_ids) > settings.image_max_reference_images:
+                    raise TooManyReferenceImages(
+                        f"最多支持 {settings.image_max_reference_images} 张参考图"
+                    )
+                # 图片生成不走 RAG，也不注文件来源；附件快照仍保留，供展示与重生成。
+                sources = []
+                rag_block = None
+                agent_mode = "off"
+            else:
+                has_current_images = any(
+                    item.kind == KIND_IMAGE for item in attachments
+                )
+                if has_current_images and not self.provider.supports(Capability.VISION):
+                    raise CapabilityNotSupported(
+                        "当前视觉模型未启用，请在后端配置 LLM_VISION_MODEL"
+                    )
+                if creative or has_current_images:
+                    # 创作模式与带图请求都走确定性的 P1 路径：
+                    # 图片 + function calling 的兼容性差，且工具结果对看图帮助有限。
+                    agent_mode = "off"
+                else:
+                    agent_mode = _normalize_agent_mode(
+                        "auto", settings, mcp_tools=mcp_enabled
+                    )
+                if not content.strip():
+                    if not has_current_images:
+                        # 空正文只能配图片；只附带文档时模型没有可回答的问题。
+                        raise ValidationAppError("消息内容或图片至少提供一个")
+                    # 只发图片时没有可搜索的查询词。
+                    search_mode = "off"
 
             messages = MessageRepository(session)
             # 插入之前先看一眼有没有历史，用来判断是不是首轮。
@@ -394,25 +486,60 @@ class ChatService:
                 status=STATUS_COMPLETE,
                 metadata_json=user_metadata,
             )
+            user_message_id = user_message.id
             assistant_message = await messages.create(
                 conversation_id, role=ROLE_ASSISTANT, content="", status=STATUS_STREAMING
             )
             await conversations.touch(conversation_id)
 
             history = await messages.list_recent(conversation_id, limit=HISTORY_FETCH_LIMIT)
-            # 与消息同事务读取/标记记忆：关闭时返回空；默认开启（无 settings 行）。
-            memory_context = await load_memory_context(
-                session, user_id=user_id, query=content
+            # 视觉：收集当前消息与最近几轮用户消息里的图片，做归属校验与缩放。
+            vision_context = (
+                await build_vision_context(
+                    session,
+                    user_id=user_id,
+                    history=history,
+                    storage=get_storage(),
+                    settings=settings,
+                )
+                if not is_image_mode
+                else None
+            )
+            if (
+                has_current_images
+                and vision_context is not None
+                and not vision_context.by_message_id.get(user_message_id)
+            ):
+                raise ValidationAppError("图片无法读取，请重新上传")
+            # 历史里只要有图片，adapter 就不会暴露 tools（图片 + function calling
+            # 兼容性差），因此整轮统一走 P1，避免提示词说“可调用工具”但实际没有。
+            if vision_context is not None and vision_context.total and not is_image_mode:
+                agent_mode = "off"
+                # 元数据在消息落库前就写好了；这里同步修正，避免刷新后显示
+                # “工具模式 auto”但实际走的是 P1。
+                user_metadata["agent_mode"] = agent_mode
+                user_message.metadata_json = dict(user_metadata)
+            # 与消息同事务读取/标记记忆：图片生成模式没有可提炼的长期偏好。
+            memory_context = (
+                await load_memory_context(session, user_id=user_id, query=content)
+                if not is_image_mode
+                else None
             )
             await session.commit()
 
+        image_count = vision_context.total if vision_context else 0
+        document_count = sum(
+            1 for item in attachments if item.kind == KIND_DOCUMENT
+        )
         system_prompt = _compose_system_prompt(
             rag_block=rag_block,
             agent_mode=agent_mode,
-            attachment_count=len(attachments),
-            memory_block=memory_context.block or None,
+            attachment_count=document_count,
+            memory_block=(memory_context.block if memory_context else None) or None,
             mcp_enabled=mcp_enabled,
             mode=chat_mode,
+            image_count=image_count,
+            vision_truncated=bool(vision_context and vision_context.truncated),
         )
         provider_messages = build_context(
             history,
@@ -424,14 +551,20 @@ class ChatService:
                 search_mode=search_mode,
                 agent_mode=agent_mode,
             ),
+            images_by_message_id=(
+                vision_context.by_message_id if vision_context else None
+            ),
         )
         return PreparedTurn(
             conversation_id=conversation_id,
-            user_message_id=user_message.id,
+            user_message_id=user_message_id,
             assistant_message_id=assistant_message.id,
             provider_messages=provider_messages,
             is_first_turn=is_first_turn,
-            first_user_content=content,
+            first_user_content=(
+                content.strip()
+                or ("图片对话" if has_current_images else content)
+            ),
             title_is_default=title_is_default,
             user_id=user_id,
             attachment_ids=[attachment.id for attachment in attachments],
@@ -439,10 +572,14 @@ class ChatService:
             query=content,
             search_mode=search_mode,
             agent_mode=agent_mode,
-            memory_enabled=memory_context.enabled,
-            memory_ids=memory_context.ids,
+            memory_enabled=bool(memory_context and memory_context.enabled),
+            memory_ids=memory_context.ids if memory_context else [],
             mcp_enabled=mcp_enabled,
             mode=chat_mode,
+            vision_required=bool(image_count),
+            image_count=image_count,
+            image_prompt=content.strip() if is_image_mode else "",
+            image_reference_ids=image_reference_ids,
         )
 
     async def prepare_regenerate(self, *, conversation_id: int, user_id: int) -> PreparedTurn:
@@ -475,22 +612,61 @@ class ChatService:
                 (last_user.metadata_json or {}).get("mode", ChatMode.CHAT.value)
             )
             creative = chat_mode != ChatMode.CHAT.value
+            is_image_mode = chat_mode == ChatMode.IMAGE.value
             # 旧消息里的 agent_mode 不再参与决策；创作模式重新生成仍禁用工具。
             mcp_enabled = bool(self.mcp_manager and self.mcp_manager.has_tools)
-            agent_mode = (
-                "off"
-                if creative
-                else _normalize_agent_mode("auto", settings, mcp_tools=mcp_enabled)
-            )
-            scoped, sources, rag_block = await self._prepare_rag(
-                session=session,
-                settings=settings,
-                user_id=user_id,
-                conversation_id=conversation_id,
-                query=last_user.content or "",
-                attachment_ids=attachment_ids,
-                strict=False,
-            )
+            image_reference_ids: list[int] = []
+            if is_image_mode:
+                if self.image_provider is None or not settings.image_generation_enabled:
+                    raise ImageGenerationUnavailable()
+                image_reference_ids = [
+                    int(item["id"])
+                    for item in raw_attachments
+                    if isinstance(item, dict)
+                    and item.get("kind") == KIND_IMAGE
+                    and isinstance(item.get("id"), int)
+                ][: settings.image_max_reference_images]
+                agent_mode = "off"
+                search_mode = "off"
+                scoped, sources, rag_block = [], [], None
+            else:
+                agent_mode = (
+                    "off"
+                    if creative
+                    else _normalize_agent_mode("auto", settings, mcp_tools=mcp_enabled)
+                )
+                scoped, sources, rag_block = await self._prepare_rag(
+                    session=session,
+                    settings=settings,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    query=last_user.content or "",
+                    attachment_ids=attachment_ids,
+                    strict=False,
+                )
+                if any(item.kind == KIND_IMAGE for item in scoped):
+                    agent_mode = "off"
+                    if not self.provider.supports(Capability.VISION):
+                        raise CapabilityNotSupported(
+                            "当前视觉模型未启用，请在后端配置 LLM_VISION_MODEL"
+                        )
+                    if not (last_user.content or "").strip():
+                        search_mode = "off"
+
+            # 图片模式重新生成：先收集旧生成图的磁盘 key，稍后一并清理。
+            removed_keys: list[str] = []
+            if is_image_mode and isinstance(previous.metadata_json, dict):
+                attachment_repo = AttachmentRepository(session)
+                for item in previous.metadata_json.get("images") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    file_id = item.get("file_id")
+                    if not isinstance(file_id, int):
+                        continue
+                    row = await attachment_repo.get_owned(file_id, user_id)
+                    if row is not None and row.kind == KIND_GENERATED:
+                        removed_keys.append(row.storage_key)
+                        await attachment_repo.delete_owned(file_id, user_id)
 
             # 硬删旧的助手回答：保持 messages.id 单调，也避免多轮重新生成后
             # 残留一堆被覆盖的历史回答。上下文用「截至最后一条用户消息」组装，
@@ -504,19 +680,49 @@ class ChatService:
             history = await messages.list_recent(
                 conversation_id, limit=HISTORY_FETCH_LIMIT, max_id=last_user.id
             )
+            vision_context = (
+                await build_vision_context(
+                    session,
+                    user_id=user_id,
+                    history=history,
+                    storage=get_storage(),
+                    settings=settings,
+                )
+                if not is_image_mode
+                else None
+            )
+            if vision_context is not None and vision_context.total and not is_image_mode:
+                # 与 prepare_send 一致：带历史图片的轮次不暴露工具。
+                agent_mode = "off"
             # 重新生成也使用当前开关/当前记忆，而不是重新生成时的旧快照。
-            memory_context = await load_memory_context(
-                session, user_id=user_id, query=last_user.content or ""
+            memory_context = (
+                await load_memory_context(
+                    session, user_id=user_id, query=last_user.content or ""
+                )
+                if not is_image_mode
+                else None
             )
             await session.commit()
 
+        # 数据库提交后再删磁盘，避免出现「元数据没了但文件还在」的中间态。
+        storage = get_storage()
+        for key in removed_keys:
+            try:
+                await storage.delete(key)
+            except Exception:  # noqa: BLE001 - 清理失败只记日志
+                logger.warning("重新生成时删除旧图片失败 key=%s", key)
+
+        image_count = vision_context.total if vision_context else 0
+        document_count = sum(1 for item in scoped if item.kind == KIND_DOCUMENT)
         system_prompt = _compose_system_prompt(
             rag_block=rag_block,
             agent_mode=agent_mode,
-            attachment_count=len(scoped),
-            memory_block=memory_context.block or None,
+            attachment_count=document_count,
+            memory_block=(memory_context.block if memory_context else None) or None,
             mcp_enabled=mcp_enabled,
             mode=chat_mode,
+            image_count=image_count,
+            vision_truncated=bool(vision_context and vision_context.truncated),
         )
         provider_messages = build_context(
             history,
@@ -528,6 +734,9 @@ class ChatService:
                 search_mode=search_mode,
                 agent_mode=agent_mode,
             ),
+            images_by_message_id=(
+                vision_context.by_message_id if vision_context else None
+            ),
         )
         return PreparedTurn(
             conversation_id=conversation_id,
@@ -536,7 +745,10 @@ class ChatService:
             provider_messages=provider_messages,
             # 重新生成不改标题。
             is_first_turn=False,
-            first_user_content=last_user.content,
+            first_user_content=(
+                (last_user.content or "").strip()
+                or ("图片对话" if any(item.kind == KIND_IMAGE for item in scoped) else last_user.content)
+            ),
             title_is_default=False,
             user_id=user_id,
             attachment_ids=[attachment.id for attachment in scoped],
@@ -544,10 +756,14 @@ class ChatService:
             query=last_user.content or "",
             search_mode=search_mode,
             agent_mode=agent_mode,
-            memory_enabled=memory_context.enabled,
-            memory_ids=memory_context.ids,
+            memory_enabled=bool(memory_context and memory_context.enabled),
+            memory_ids=memory_context.ids if memory_context else [],
             mcp_enabled=mcp_enabled,
             mode=chat_mode,
+            vision_required=bool(image_count),
+            image_count=image_count,
+            image_prompt=(last_user.content or "").strip() if is_image_mode else "",
+            image_reference_ids=image_reference_ids,
         )
 
     # --- 流式执行 ---
@@ -575,10 +791,14 @@ class ChatService:
                 "assistant_message_id": prepared.assistant_message_id,
             }
 
-            # 两个模式共用同一个执行契约：只产出 token/tool_status/source，
-            # 状态写进 TurnState；message_start/message_end、引用校验与落库
-            # 都由 run_turn 统一负责。
-            executor = self._run_agent if prepared.agent_mode == "auto" else self._run_p1
+            # 三个执行器共用同一个契约：只产出各自的事件，状态写进 TurnState；
+            # message_start/message_end、引用校验与落库都由 run_turn 统一负责。
+            if prepared.mode == ChatMode.IMAGE.value:
+                executor = self._run_image
+            elif prepared.agent_mode == "auto":
+                executor = self._run_agent
+            else:
+                executor = self._run_p1
             async for item in executor(state, prepared, request):
                 yield item
 
@@ -639,6 +859,52 @@ class ChatService:
             return
 
         await self._finalize_safely(prepared, state)
+
+    async def _run_image(
+        self, state: TurnState, prepared: PreparedTurn, request: Request
+    ) -> AsyncIterator["ChatEvent"]:
+        """图片生成执行器：不调用 LLM，直接把提示词交给图片供应商。"""
+        if self.image_provider is None:
+            raise ImageGenerationUnavailable()
+        yield "image_status", {"status": "running", "message": "正在生成图片…"}
+        if await request.is_disconnected():
+            state.status = STATUS_INTERRUPTED
+            state.finish_reason = "interrupted"
+            return
+
+        task = asyncio.create_task(
+            self.image_service.generate(
+                user_id=prepared.user_id,
+                conversation_id=prepared.conversation_id,
+                prompt=prepared.image_prompt,
+                reference_ids=prepared.image_reference_ids,
+            )
+        )
+        try:
+            # 生成可能要几十秒；每 10 秒发一个 SSE 注释，避免代理/浏览器把
+            # 长时间无数据的连接当成 hang 而断开。
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=10.0)
+                if task in done:
+                    artifacts = task.result()
+                    break
+                yield "keepalive", {}
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+
+        for index, artifact in enumerate(artifacts):
+            payload = image_metadata(artifact, index)
+            state.images.append(payload)
+            yield "image", payload
+
+        caption = f"已生成 {len(artifacts)} 张图片。"
+        state.chunks.append(caption)
+        state.finish_reason = "stop"
+        state.model_provider = self.image_provider.name
+        state.model_name = self.image_provider.model
+        yield "token", {"text": caption}
+        yield "image_status", {"status": "done", "count": len(artifacts)}
 
     async def _run_agent(
         self, state: TurnState, prepared: PreparedTurn, request: Request
@@ -732,6 +998,13 @@ class ChatService:
                 prepared.provider_messages, extra_prompt
             )
 
+        # 有图片时 adapter 会自动切到视觉模型；这里记录实际使用的模型名。
+        if prepared.vision_required:
+            state.model_name = getattr(self.provider, "vision_model", None)
+        else:
+            state.model_name = getattr(self.provider, "model", None)
+        state.model_provider = self.provider.name
+
         async for event in self.provider.stream_chat(
             provider_messages, self._options_factory()
         ):
@@ -769,6 +1042,8 @@ class ChatService:
             metadata["tool_statuses"] = list(state.tool_statuses)
         if state.citation_report:
             metadata["citation_report"] = state.citation_report
+        if state.images:
+            metadata["images"] = list(state.images)
         if prepared.agent_mode == "auto":
             metadata["agent"] = {
                 "steps": state.steps,
@@ -788,8 +1063,8 @@ class ChatService:
                     prepared.assistant_message_id,
                     content="".join(state.chunks),
                     status=state.status,
-                    model_provider=self.provider.name,
-                    model_name=getattr(self.provider, "model", None),
+                    model_provider=state.model_provider or self.provider.name,
+                    model_name=state.model_name or getattr(self.provider, "model", None),
                     metadata_json=metadata or None,
                 )
                 await ConversationRepository(session).touch(prepared.conversation_id)

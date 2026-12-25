@@ -162,7 +162,15 @@ SERPAPI_API_KEY=...
 | `TEST_DATABASE_URL` | 空 | 集成测试库；留空则集成测试整体跳过 |
 | `LLM_PROVIDER` | `mock` | `mock` 或 `deepseek` |
 | `LLM_API_KEY` / `LLM_MODEL` | 空 | `deepseek` 模式下必填 |
-| `UPLOAD_DIR` / `MAX_UPLOAD_MB` | `../data/uploads` / 20 | 本地私有上传目录 / 单文件大小上限 |
+| `LLM_VISION_MODEL` | 空 | 视觉模型；留空表示不支持图片。`deepseek-flash` 已支持图片输入 |
+| `LLM_VISION_BASE_URL` / `LLM_VISION_API_KEY` | 空 | 留空复用主 LLM 配置；换视觉供应商只改这三项 |
+| `VISION_HISTORY_TURNS` / `VISION_MAX_IMAGES_PER_REQUEST` | 2 / 4 | 回溯几轮用户图片 / 单次最多送几张 |
+| `VISION_MAX_IMAGE_EDGE` / `VISION_MAX_IMAGE_BYTES` | 1568 / 4000000 | 送模型前缩放的最长边 / 编码后单图字节上限 |
+| `IMAGE_PROVIDER` / `IMAGE_MODEL` | `none` / 空 | `none`、`volcengine`（Seedream）或 `mock` |
+| `IMAGE_API_KEY` / `IMAGE_BASE_URL` | 空 / `https://ark.cn-beijing.volces.com/api/v3` | 火山方舟密钥与端点 |
+| `IMAGE_SIZE` / `IMAGE_DAILY_LIMIT` | `2K` / 20 | 生成尺寸 / 每用户每日生成张数上限 |
+| `IMAGE_MAX_REFERENCE_IMAGES` / `IMAGE_MAX_UPLOAD_MB` | 4 / 10 | 参考图张数 / 图片上传上限 |
+| `UPLOAD_DIR` / `MAX_UPLOAD_MB` | `../data/uploads` / 20 | 本地私有上传目录 / 文档大小上限 |
 | `RAG_TOP_K` / `RAG_CHUNK_SIZE_CHARS` / `RAG_CHUNK_OVERLAP_CHARS` | 4 / 800 / 100 | 检索片段数 / 切块长度 / 重叠 |
 | `RAG_CONTEXT_MAX_CHARS` / `RAG_MAX_EXTRACTED_CHARS` | 4000 / 1000000 | 文件资料预算 / 单文件提取字符上限 |
 | `SEARCH_PROVIDER` / `SEARCH_FALLBACK_PROVIDER` | `none` / 空 | 联网搜索主源 / 可选备源 |
@@ -258,7 +266,7 @@ ai-assistant-v1/
 │   ├── types/             # 与后端 schema 对应的类型
 │   ├── views/             # 页面
 │   └── utils/             # Markdown、metadata 解析
-├── backend/scripts/       # eval_p15.py、mcp_demo_server.py
+├── backend/scripts/       # eval_p15.py、eval_p2.py、eval_p4.py、mcp_demo_server.py
 ├── backend/mcp_servers.example.json # MCP server 配置示例（实际文件 gitignore）
 ├── backend/tests/fixtures/ # 评测文档生成器、MCP fake server
 └── data/uploads/          # 本地上传目录（已使用）
@@ -273,13 +281,16 @@ ai-assistant-v1/
 5. **Agent 工具（P2）**：直接提问 → 算数、查文件、查网页或组合任务时模型按需调用工具 → 工具状态条（参数/耗时/失败原因）、`tool_runs` 日志；mock 下用 `__mock_tool__calculator {"expression":"(1+2)*3"}` 触发。
 6. **记忆（P3）**：默认开启；聊两轮后自动提炼偏好；设置页可看条数、关闭记忆、清空全部。关闭/清空后新的回答不再召回。
 7. **帮我写作（P3 收尾）**：输入框工具栏点「帮我写作」→ 蓝色 `帮我写作 ×` chip、占位符“输入主题和写作要求”；可写文章、润色、续写、列大纲、总结，点 × 回到普通对话。写作模式不调用 Agent/MCP 工具，附件和联网搜索仍可用。
-8. **MCP（P6 切片）**：复制 `backend/mcp_servers.example.json` 为 `mcp_servers.json`，在 `.env` 设 `MCP_ENABLED=true` 并重启；设置页显示 MCP server 状态。聊天里让模型调用 MCP echo/add、列出并读取 `demo://readme`、获取 `explain` prompt；工具状态条会显示 `MCP/demo` 标签。
+8. **图片理解（P4）**：普通聊天或写作模式上传 PNG/JPEG/WebP/GIF → 消息里出现缩略图 → 直接提问或只发图不打字；模型基于图片回答。配置 `LLM_VISION_MODEL=deepseek-flash` 即可（复用主 LLM key）。
+9. **图片生成（P4）**：工具栏点「图片生成」→ 紫色 chip；输入提示词或再上传 1–4 张参考图 → 生成结果出现在对话里，可打开/下载。配置 `IMAGE_PROVIDER=volcengine` + 方舟 `IMAGE_MODEL` + `IMAGE_API_KEY`。未接方舟时可先设 `IMAGE_PROVIDER=mock` 跑通 UI。`scripts/eval_p4.py --mode mock|real` 可做回归。
+10. **MCP（P6 切片）**：复制 `backend/mcp_servers.example.json` 为 `mcp_servers.json`，在 `.env` 设 `MCP_ENABLED=true` 并重启；设置页显示 MCP server 状态。聊天里让模型调用 MCP echo/add、列出并读取 `demo://readme`、获取 `explain` prompt；工具状态条会显示 `MCP/demo` 标签。
 
 ## 已知限制
 
 - **文件 RAG 是关键词检索**：中文二元组 + 英文/代码词 + IDF/标题路径，同义改写/跨语言召回仍有限；扫描版 PDF/图片不 OCR。
 - **搜索正文依赖 Tavily raw content**：SerpApi 备源仍只有摘要；宽泛新闻可能只返回单一媒体，模型必须明确说明来源不足；没有自建页面抓取器/SSRF 面。
-- **图片上传暂不支持**（415）；图像理解与语音在 P4。
+- **图片能力**：支持 PNG/JPEG/WebP/GIF，不收 SVG/BMP（SVG 内联有 XSS 风险）；扫描版 PDF 仍不 OCR。图片理解需要 `LLM_VISION_MODEL`；图片生成需要 `IMAGE_PROVIDER` + `IMAGE_MODEL` + `IMAGE_API_KEY`，未配置时入口隐藏、上传图片返回 `capability_not_supported`。已用 `doubao-seedream-5-5-261028` + `b64_json` 实测通过；`IMAGE_BASE_URL` 只写 API 根（`/api/v3`），写成完整 `/images/generations` 会重复拼接（适配器会自动纠正，但建议按示例配置）。
+- **生图模式不做**多轮“继续改同一张”的上下文继承、LLM 改写提示词、放大/抠图；参考图直接交给 Seedream。语音（ASR/TTS）顺延 P4b。
 - **工具由后端自动选择**：`TOOLS_ENABLED` 非空或有可用 MCP 工具即启用工具循环，模型按需调用；两者都没有时回落 P1 预检索。联网搜索仍需用户打开开关授权。工具结果不写入 `messages` 表，后续轮次不重放工具上下文，只能通过最终回答与 `tool_runs` 追溯。
 - **MCP 是 Stdio 切片**：server 由 operator 配置、进程级且不分用户；没有 per-message 授权开关、HTTP 传输、`list_changed` 热更新；`.venv` 需安装 `mcp`。多用户隔离（P5）前不要让 MCP server 暴露用户私有数据。
 - **P2 已评测**：11 个场景（mock 2 + 真实 9）全部通过，详见 `docs/P2-EVALUATION.md`；真实评测非确定性，web 用例在搜索降级时允许 skip 并记录原因。搜索慢时模型可能重试，单轮 web 对话可能需要 30–40s。
